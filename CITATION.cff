@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use this code or its results, please cite it as below."
+title: "Deep Learning Calibration of the SABR Model"
+authors:
+  - family-names: Zhou
+    given-names: Zizhe
+version: 1.0.0
+date-released: 2026-12-04
+license: MIT
+repository-code: "https://github.com/kevin-666777/sabr-neural-calibration"
+keywords:
+  - SABR
+  - stochastic volatility
+  - model calibration
+  - neural networks
+  - quantitative finance
