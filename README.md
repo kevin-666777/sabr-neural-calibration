@@ -94,7 +94,7 @@ Gradients are verified with `torch.autograd.gradcheck`, including an exactly at-
 |---|---|
 | Parameter | MSE in $y$-space |
 | IV | $\frac{1}{NM}\sum_{i,j}\big(\sigma_{\text{Hagan}}(K_j;\theta_i)-\sigma_{\text{Hagan}}(K_j;\hat\theta_i)\big)^2$ against the *clean* smile, backpropagated through the differentiable Hagan formula |
-| Hybrid | Parameter + 10 × IV |
+| Hybrid | Parameter + 10 × IV. The weight 10 was set by hand and not tuned; at this weight the IV term is several times larger than the parameter term, so the hybrid model behaves much like the IV model. |
 | No-arbitrage | Hybrid + $\lambda\cdot\text{mean}\big(\max(0,-F\,\hat p(K))\big)$, where $\hat p$ is the Breeden–Litzenberger density of the *predicted* smile on $K/F\in[0.2,3]$, far beyond the input grid |
 
 **Training.** Adam (learning rate $10^{-3}$, batch size 512), ReduceLROnPlateau, early stopping on validation loss (patience 15), gradient clipping.
@@ -120,7 +120,7 @@ The table above shows a clear **trade-off**:
 
 <p align="center"><img src="figures/10_rho_nu_tradeoff.png" width="85%"></p>
 
-For the parameter-loss network, the errors in $\rho$ and $\nu$ form an isotropic cloud. For the IV-based networks the cloud is **hourglass-shaped**: a large $\nu$ error in either direction comes with a large $\rho$ error in either direction. Because the pattern is symmetric, the signed correlation of the errors is close to zero and does not capture it; the shape is the relevant diagnostic. Within a 0.7–1.3 strike window, skew and curvature can be traded against each other while leaving the smile nearly unchanged.
+For the parameter-loss network, the errors in $\rho$ and $\nu$ form a compact cloud. For the IV-based networks the cloud is **hourglass-shaped**: a large $\nu$ error in either direction comes with a large $\rho$ error in either direction. Because the pattern is symmetric, the signed correlation of the errors is close to zero (0.06 for all three models) and does not capture it. The correlation of the *absolute* errors is 0.54, 0.62 and 0.57 for the parameter, IV and hybrid losses: smiles that are hard for $\rho$ are also hard for $\nu$ in every model, most strongly under the IV loss. Within a 0.7–1.3 strike window, skew and curvature can be traded against each other while leaving the smile nearly unchanged.
 
 **Maturity dependence** (`figures/11_error_vs_T.png`):
 
@@ -183,7 +183,7 @@ Each configuration was trained once, so differences of a few bp are within run-t
 ### 3.6 Extensions
 
 * **No-arbitrage penalty.** The penalty reduces the share of arbitrageable predictions only from 0.66% to 0.58%, at negligible cost (+0.5 bp IV RMSE). The reason is that the networks already produce *fewer* arbitrageable parameter sets than the ground truth (0.6–1.5% vs. 1.8%): by shrinking extreme parameters, they avoid the region where the Hagan expansion breaks down. The penalty would matter more with wider parameter ranges.
-* **Convolutional network.** The CNN is the best model trained, with 25.5 bp IV RMSE vs. 31.8 bp for the MLP and lower parameter errors throughout. This comparison is **confounded**, however: the CNN also uses less dropout (0.1), no BatchNorm and about 4× more parameters, and Section 3.5 shows that lower dropout and greater width help on their own.
+* **Convolutional network.** The CNN is the best model trained, with 25.5 bp IV RMSE vs. 31.8 bp for the MLP and lower parameter errors throughout. This comparison is **confounded**, however: the CNN also uses less dropout (0.1), no BatchNorm and about 5× more parameters (138,051 vs. 27,907), and Section 3.5 shows that lower dropout and greater width help on their own.
 
 ## 4. Limitations
 

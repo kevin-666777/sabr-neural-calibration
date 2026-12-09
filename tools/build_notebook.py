@@ -527,7 +527,7 @@ savefig(fig, "10_rho_nu_tradeoff"); plt.show()
 """)
 
 md(r"""
-The **shape** of these clouds is more informative than the signed correlation. For the parameter-loss model the errors form a round blob: ρ and ν errors are roughly independent. For the IV-loss and hybrid models the cloud has an **hourglass** shape: large ν errors (in either direction) come together with large ρ errors (in either direction). Because the pattern is symmetric, the signed correlation is close to zero and does not capture it, which is why the correlation of absolute errors is shown as well. The hourglass is the visual signature of the ρ–ν identifiability problem: once the network gets ν wrong, ρ has to move to compensate in order to keep the smile right.
+The **shape** of these clouds is more informative than the signed correlation. For the parameter-loss model the errors form a compact cloud. For the IV-loss and hybrid models the cloud has an **hourglass** shape: large ν errors (in either direction) come together with large ρ errors (in either direction). Because the pattern is symmetric, the signed correlation is close to zero and does not capture it, which is why the correlation of absolute errors is shown as well. The hourglass is the visual signature of the ρ–ν identifiability problem: once the network gets ν wrong, ρ has to move to compensate in order to keep the smile right.
 """)
 
 md(r"""
@@ -832,7 +832,7 @@ md(r"""
 
 Its validation curve is also smoother and it keeps improving for longer (best epoch about 73 vs about 53 for the MLP).
 
-**Caveat for a fair comparison**: the CNN differs from the MLP in more than the convolutions. It uses **dropout 0.1 instead of 0.2 and no BatchNorm**, and it has roughly four times as many parameters (the checkpoint is about 565 KB vs 129 KB). Section 9 showed that lower dropout and more width each help on their own, so part of the CNN's advantage is probably due to these differences rather than to the convolutions. A clean comparison would match dropout and parameter count.
+**Caveat for a fair comparison**: the CNN differs from the MLP in more than the convolutions. It uses **dropout 0.1 instead of 0.2 and no BatchNorm**, and it has about five times as many parameters (138,051 vs 27,907). Section 9 showed that lower dropout and more width each help on their own, so part of the CNN's advantage is probably due to these differences rather than to the convolutions. A clean comparison would match dropout and parameter count.
 """)
 
 md(r"""
