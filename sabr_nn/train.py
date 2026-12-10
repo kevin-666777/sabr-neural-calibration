@@ -6,7 +6,6 @@ Training, prediction, timing and hyperparameter sensitivity analysis.
 Loss functions (TrainConfig.loss):
     'param'  : parameter MSE in y space
     'iv'     : plug predicted parameters into the differentiable Hagan formula; MSE vs true (clean) IVs
-    'hybrid' : param + iv_weight * iv
 If arb_weight > 0, a physics-informed no-arbitrage penalty is added: the risk-neutral density is approximated
 by second differences of Black prices on a fine strike grid, and negative density is penalized.
 """
@@ -25,8 +24,7 @@ from .sabr import hagan_vol_torch, black_call_torch
 
 @dataclass
 class TrainConfig:
-    loss: str = "param"          # 'param' | 'iv' | 'hybrid'
-    iv_weight: float = 1.0       # weight of the IV term in 'hybrid' (IV error measured in vol %)
+    loss: str = "param"          # 'param' | 'iv'
     arb_weight: float = 0.0      # no-arbitrage penalty weight
     lr: float = 1e-3
     weight_decay: float = 0.0
@@ -131,7 +129,7 @@ class SABRLoss:
         x, y, iv, K, T, F = batch
         cfg = self.cfg
         parts = {"param": nn.functional.mse_loss(out, y)}
-        need_params = cfg.loss in ("iv", "hybrid") or cfg.arb_weight > 0
+        need_params = cfg.loss == "iv" or cfg.arb_weight > 0
         if need_params:
             alpha, rho, nu = self.y_tf.from_y_torch(out)
             Fc, Tc = F[:, None], T[:, None]
@@ -144,8 +142,6 @@ class SABRLoss:
             total = parts["param"]
         elif cfg.loss == "iv":
             total = parts["iv"]
-        elif cfg.loss == "hybrid":
-            total = parts["param"] + cfg.iv_weight * parts["iv"]
         else:
             raise ValueError(cfg.loss)
         if cfg.arb_weight > 0:

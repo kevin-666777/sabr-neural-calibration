@@ -27,7 +27,7 @@ md(r"""
 | 2 | Synthetic data: parameter sampling, noise, filtering, feature/target transforms |
 | 3 | Network architecture |
 | 4 | Baseline training (parameter-MSE loss) |
-| 5 | IV-MSE loss and hybrid loss (differentiable Hagan formula) |
+| 5 | IV-MSE loss (differentiable Hagan formula) |
 | 6 | Test-set evaluation: scatter plots, error histograms, IV fits, identifiability |
 | 7 | Speed and accuracy vs. Levenberg–Marquardt |
 | 8 | Robustness to noise |
@@ -55,7 +55,7 @@ main.ipynb            # this notebook
 
 * Dependencies: `pip install -r requirements.txt` (NumPy, SciPy, pandas, matplotlib, PyTorch; on Apple Silicon PyTorch ships with MPS support).
 * `RETRAIN = False` loads the trained models from `results/` and only recomputes the evaluation and figures (a few minutes). Set `RETRAIN = True` to retrain everything from scratch.
-* A full run should take roughly 15–30 minutes on an M-series Mac CPU, about half of it for the hyperparameter sensitivity analysis. Set `RUN_SENSITIVITY = False` to get through the main pipeline first.
+* Training everything from scratch (`RETRAIN = True`) took about 45 minutes on an M-series Mac CPU, most of it for the two convolutional networks. Set `RUN_SENSITIVITY = False` to skip the hyperparameter study.
 * Figures are saved to `figures/` and tables to `results/`, ready for the report and presentation.
 """)
 
@@ -353,7 +353,7 @@ models[NAME], hists[NAME] = get_or_train("nn_param", SABRCalibrationNN, MLP_KW, 
 # =============================================================================
 md(r"""
 ---
-## 5. IV-MSE loss and hybrid loss
+## 5. IV-MSE loss
 
 ### 5.1 Why define the loss in IV space
 
@@ -364,8 +364,6 @@ The second loss **plugs the predicted parameters back into the Hagan formula** a
 $$L_{\text{IV}} = \frac{1}{N M}\sum_{i=1}^N\sum_{j=1}^M \Big(\sigma_{IV}(K_j;\theta_i) - \sigma_{SABR}(K_j;\hat\theta_i)\Big)^2 .$$
 
 Here $\sigma_{IV}(K_j;\theta_i)$ are the **clean** IVs (without noise) generated from the true parameters, measured in vol % in the implementation. This requires the Hagan formula to be **differentiable with respect to the parameters**, so `sabr.py` contains a PyTorch version whose gradients are computed by autograd.
-
-**Hybrid loss**: $L = L_{\text{param}} + \lambda L_{\text{IV}}$. The parameter term provides a stable supervision signal, while the IV term focuses the model on the pricing error that actually matters.
 
 ### 5.2 Numerical pitfalls of a differentiable Hagan formula
 
@@ -393,15 +391,13 @@ code(r"""
 NAME = "NN · IV loss"
 models[NAME], hists[NAME] = get_or_train("nn_iv", SABRCalibrationNN, MLP_KW, loss="iv")
 
-NAME = "NN · hybrid loss"
-models[NAME], hists[NAME] = get_or_train("nn_hybrid", SABRCalibrationNN, MLP_KW, loss="hybrid", iv_weight=10.0)
 """)
 
 md(r"""
 ### 5.3 Training curves
 
 * Left: each model's train (dashed) and validation (solid) loss on **its own objective**; the dotted vertical line marks the epoch chosen by early stopping. Values of different losses are not directly comparable.
-* Right: validation IV RMSE (bp) on a **common scale**, so the three models can be compared.
+* Right: validation IV RMSE (bp) on a **common scale**, so the two models can be compared.
 
 Things to look for: whether the train and validation curves stay close (Dropout makes the train loss higher, which is normal); whether the loss drops in steps when the learning rate decays; and whether the IV-loss model reaches a lower IV RMSE.
 """)
@@ -419,8 +415,8 @@ md(r"""
 
 * **The training loss lies above the validation loss** for every model (dashed above solid). This is not a bug: Dropout is active during training and switched off at evaluation, so the training loss is measured on a deliberately "noisier" network. It is the first hint that Dropout is costing accuracy.
 * **The validation IV RMSE is very jumpy**, moving between roughly 35 and 80 bp from one epoch to the next, especially early on. This is the typical symptom of BatchNorm and Dropout used together (the BatchNorm statistics are estimated on dropped-out activations during training but on full activations at evaluation).
-* Because the validation curve is so noisy, **early stopping triggers relatively early**: the parameter-loss model ran about 105 epochs (best epoch about 90), while the IV-loss and hybrid models stopped after about 57 and 68 epochs (best epochs about 42 and 53). The IV-based models were still improving slowly when they stopped.
-* On the common scale, the IV-loss and hybrid models end at a lower IV RMSE than the parameter-loss model, as expected, but none of them gets anywhere near the noise level. Section 9 shows that most of this gap is caused by Dropout.
+* Because the validation curve is so noisy, **early stopping triggers relatively early**: the parameter-loss model ran about 105 epochs (best epoch about 90), while the IV-loss model stopped after about 57 epochs (best epoch about 42).
+* On the common scale, the IV-loss model ends at a slightly lower IV RMSE than the parameter-loss model, as expected, but neither gets close to the noise level.
 """)
 
 # =============================================================================
@@ -458,14 +454,13 @@ md(r"""
 
 | Model | RMSE α | RMSE ρ | RMSE ν | IV RMSE vs clean | IV RMSE vs noisy |
 |---|---|---|---|---|---|
-| NN · param loss | 0.0009 | **0.078** | **0.059** | 39.8 bp | 47.8 bp |
-| NN · IV loss | 0.0019 | 0.160 | 0.159 | 34.3 bp | 44.1 bp |
-| NN · hybrid loss | 0.0018 | 0.148 | 0.145 | **31.8 bp** | **42.1 bp** |
+| NN · param loss | **0.0009** | **0.078** | **0.059** | 39.8 bp | 47.8 bp |
+| NN · IV loss | 0.0019 | 0.160 | 0.159 | **34.3 bp** | **44.1 bp** |
 | (true params) | 0 | 0 | 0 | 0 | 33.5 bp |
 
-* **There is a clear trade-off between parameter accuracy and smile accuracy.** The parameter-loss model has by far the best parameters (ρ and ν errors about half those of the other two) but the worst smile fit; the IV-based losses fit the smile better while their parameters are much worse. This is the identifiability problem from Section 1 showing up in the numbers: there are directions in parameter space along which the smile barely changes, and a loss defined on the smile does not care where along those directions it ends up.
-* **The "(true params)" row gives the noise floor**: even the true parameters are 33.5 bp away from the noisy quotes. All networks sit **above** this floor (42–48 bp), so they are **underfitting**, not fitting the noise. The IV error versus the clean smile (32–40 bp) is essentially model error of the network, not noise.
-* **α is easy in every model** (relative error 1–2%), because it is pinned down by the ATM level.
+* **There is a clear trade-off between parameter accuracy and smile accuracy.** The parameter-loss model has by far the better parameters (ρ and ν errors about half those of the IV-loss model) but the worse smile fit. This is the identifiability problem from Section 1 showing up in the numbers: there are directions in parameter space along which the smile barely changes, and a loss defined on the smile does not care where along those directions it ends up.
+* **The "(true params)" row gives the noise floor**: even the true parameters are 33.5 bp away from the noisy quotes. Both networks sit **above** this floor (44–48 bp), so they are **underfitting**, not fitting the noise. The IV error versus the clean smile (34–40 bp) is essentially model error of the network, not noise.
+* **α is easy for both models** (relative error 1–2%), because it is pinned down by the ATM level.
 """)
 
 md(r"""
@@ -482,9 +477,9 @@ savefig(fig, "07_true_vs_pred"); plt.show()
 md(r"""
 **Observations.**
 
-* **α** lies on the diagonal for all three models.
+* **α** lies on the diagonal for both models.
 * **Parameter loss**: ρ and ν follow the diagonal well, with visible **shrinkage at the ends of the range**: predictions for ρ near ±0.8 are pulled towards zero, small ν (0.1–0.2) is over-predicted and ν near 0.8 is under-predicted. This is what a network trained with MSE should do: it estimates the conditional mean $E[\theta \mid \text{smile}]$, and near the edges of the prior the conditional mean is pulled inwards.
-* **IV and hybrid loss**: the ν panels are almost **flat**: whatever the true ν, the prediction lands around 0.4–0.5, i.e. close to the middle of the sampling range. These models have essentially stopped trying to identify ν and use ρ (and α) to fit the smile instead; ρ scatter widens visibly for ρ > 0.3. The IV loss gives very little gradient along the direction in which ν and ρ compensate each other, so ν drifts to wherever it does least damage on average.
+* **IV loss**: the ν panel is almost **flat**: whatever the true ν, the prediction lands around 0.4–0.5, i.e. close to the middle of the sampling range. This model has essentially stopped trying to identify ν and uses ρ (and α) to fit the smile instead. The IV loss gives very little gradient along the direction in which ν and ρ compensate each other, so ν drifts to wherever it does least damage on average.
 """)
 
 md(r"""
@@ -527,7 +522,7 @@ savefig(fig, "10_rho_nu_tradeoff"); plt.show()
 """)
 
 md(r"""
-The **shape** of these clouds is more informative than the signed correlation. For the parameter-loss model the errors form a compact cloud. For the IV-loss and hybrid models the cloud has an **hourglass** shape: large ν errors (in either direction) come together with large ρ errors (in either direction). Because the pattern is symmetric, the signed correlation is close to zero and does not capture it, which is why the correlation of absolute errors is shown as well. The hourglass is the visual signature of the ρ–ν identifiability problem: once the network gets ν wrong, ρ has to move to compensate in order to keep the smile right.
+The **shape** of these clouds is more informative than the signed correlation. For the parameter-loss model the errors form a compact cloud. For the IV-loss model the cloud has an **hourglass** shape: large ν errors (in either direction) come together with large ρ errors (in either direction). Because the pattern is symmetric, the signed correlation is close to zero (0.06 for both models) and does not capture it, which is why the correlation of absolute errors is shown as well (0.54 for the parameter loss, 0.62 for the IV loss). The hourglass is the visual signature of the ρ–ν identifiability problem: once the network gets ν wrong, ρ has to move to compensate in order to keep the smile right.
 """)
 
 md(r"""
@@ -537,15 +532,16 @@ At short maturities the effect of $\nu$ on the smile (which scales with $\nu^2 T
 """)
 
 code(r"""
-best_name = summary.drop("(true params)")["IV_RMSE_vs_clean_bp"].idxmin()
-print("Best model by IV RMSE:", best_name)
-fig = plot_error_vs_feature(test["params"], preds[best_name], test["T"], "T (years)", best_name)
+NN_NAMES = ["NN · param loss", "NN · IV loss"]   # the two loss options of the project description
+MAIN = "NN · param loss"                          # used where a single network is needed (timing, LM initial guess)
+fig = plot_error_vs_feature(test["params"], preds[MAIN], test["T"], "T (years)", MAIN)
 savefig(fig, "11_error_vs_T"); plt.show()
 """)
 
 md(r"""
-* **α error grows almost linearly with maturity** (from about 0.0007 at short maturities to about 0.0026 at 3 years). The reason is the time-correction term in the Hagan formula, $[1 + (\ldots\alpha^2\ldots + \ldots\rho\nu\alpha\ldots + \ldots\nu^2\ldots)T]$: as $T$ grows, the ATM level depends more and more on ρ and ν as well, so errors in ρ and ν leak into α.
-* **ρ and ν errors are roughly flat in T** (within about 0.14–0.16). ν is slightly worse at short maturities, in line with the expectation that its effect scales with $\nu^2 T$, but the effect is small for this model: the dominant source of ν error is the identifiability issue described above, not maturity.
+* **α error** rises from about 0.0008 at one year to 0.0012 at three years. The time-correction term in the Hagan formula, $[1 + (\ldots\alpha^2\ldots + \ldots\rho\nu\alpha\ldots + \ldots\nu^2\ldots)T]$, makes the ATM level depend more on ρ and ν as $T$ grows, so errors in ρ and ν leak into α.
+* **ρ error** is roughly flat in T (0.076–0.083).
+* **ν error** decreases slowly with maturity (0.062 → 0.056), in line with the expectation that the effect of ν on the smile scales with $\nu^2 T$.
 """)
 
 # =============================================================================
@@ -579,16 +575,17 @@ lm_res = calibrate_batch(K64, lm_split["iv_noisy"], F64, T64, cfg.beta)
 print(f"  {lm_res['time_per_smile_ms']:.2f} ms/smile, mean function evals {lm_res['nfev'].mean():.1f}, success rate {lm_res['success'].mean():.1%}")
 
 print("NN + LM (network prediction as initial guess)...")
-nnlm_res = calibrate_batch(K64, lm_split["iv_noisy"], F64, T64, cfg.beta, x0=preds[best_name][lm_idx])
+nnlm_res = calibrate_batch(K64, lm_split["iv_noisy"], F64, T64, cfg.beta, x0=preds[MAIN][lm_idx])
 print(f"  {nnlm_res['time_per_smile_ms']:.2f} ms/smile, mean function evals {nnlm_res['nfev'].mean():.1f}, success rate {nnlm_res['success'].mean():.1%}")
 """)
 
 code(r"""
 # ----- Timing: NN on CPU / GPU -----
-timing = {"CPU": time_inference(models[best_name], test["x"], "cpu")}
+# Both networks have the same architecture, so inference time does not depend on the loss used for training.
+timing = {"CPU": time_inference(models[MAIN], test["x"], "cpu")}
 acc = accelerator_device()
 if acc is not None:
-    timing[f"GPU ({acc.type.upper()})"] = time_inference(models[best_name], test["x"], acc)
+    timing[f"GPU ({acc.type.upper()})"] = time_inference(models[MAIN], test["x"], acc)
 display(pd.DataFrame(timing).T)
 """)
 
@@ -603,9 +600,9 @@ speed_rows = [
 ]
 for dev, t in timing.items():
     speed_rows.append({"Method": f"Neural Network ({dev}) · single", "Time per smile (ms)": t["single_ms_per_smile"],
-                       "RMSE (α)": rmse_alpha(preds[best_name][lm_idx])})
+                       "RMSE (α)": rmse_alpha(preds[MAIN][lm_idx])})
     speed_rows.append({"Method": f"Neural Network ({dev}) · batch", "Time per smile (ms)": t["batch_ms_per_smile"],
-                       "RMSE (α)": rmse_alpha(preds[best_name][lm_idx])})
+                       "RMSE (α)": rmse_alpha(preds[MAIN][lm_idx])})
 speed_rows.append({"Method": "NN + LM refinement", "Time per smile (ms)": nnlm_res["time_per_smile_ms"] + timing["CPU"]["single_ms_per_smile"],
                    "RMSE (α)": rmse_alpha(nnlm_res["params"])})
 speed = pd.DataFrame(speed_rows).set_index("Method")
@@ -618,16 +615,16 @@ md(r"""
 
 **Results.**
 
-* **LM** needs about 0.93 ms per smile.
-* **Network on CPU**: 0.037 ms for a single smile (about **25× faster**) and 0.0003 ms per smile in batch mode (about **3,200× faster**).
-* **Network on GPU (MPS)**: in batch mode it is the fastest of all (about 4,100× faster than LM), but for **a single smile it takes 0.91 ms, no faster than LM**. Every GPU call has a fixed launch and synchronisation overhead that dwarfs the actual computation for a network this small; the GPU only pays off when many smiles are processed together.
-* **NN + LM** brings **no speed-up** (about 1.0 ms vs 0.93 ms). The simple heuristic initial guess is already good enough for LM to converge in about a dozen function evaluations, and most of the time per smile is fixed Python and SciPy overhead rather than iterations.
+* **LM** needs about 0.91 ms per smile.
+* **Network on CPU**: 0.040 ms for a single smile (about **22× faster**) and 0.0003 ms per smile in batch mode (about **3,500× faster**).
+* **Network on GPU (MPS)**: in batch mode it is the fastest of all (about 4,200× faster than LM), but for **a single smile it takes 0.88 ms, no faster than LM**. Every GPU call has a fixed launch and synchronisation overhead that dwarfs the actual computation for a network this small; the GPU only pays off when many smiles are processed together.
+* **NN + LM** brings **no real speed-up** (0.88 ms vs 0.91 ms). The simple heuristic initial guess is already good enough for LM to converge in about a dozen function evaluations, and most of the time per smile is fixed Python and SciPy overhead rather than iterations.
 
 ### 7.2 Accuracy comparison (on the same N_LM test samples)
 """)
 
 code(r"""
-cmp_preds = {"LM": lm_res["params"], best_name: preds[best_name][lm_idx], "NN + LM": nnlm_res["params"]}
+cmp_preds = {"LM": lm_res["params"], **{n: preds[n][lm_idx] for n in NN_NAMES}, "NN + LM": nnlm_res["params"]}
 cmp = pd.DataFrame([summary_row(n, p_true, p, lm_split, cfg.beta) for n, p in cmp_preds.items()]).set_index("method")
 display(cmp); cmp.to_csv("results/lm_vs_nn_accuracy.csv")
 
@@ -642,24 +639,24 @@ md(r"""
 
 | Method | RMSE α | RMSE ρ | RMSE ν | IV RMSE vs clean | IV RMSE vs noisy |
 |---|---|---|---|---|---|
-| LM | **0.0007** | 0.186 | **0.073** | **15.4 bp** | 29.8 bp |
-| NN · hybrid loss | 0.0018 | **0.149** | 0.143 | 31.9 bp | 42.9 bp |
+| LM | **0.0007** | 0.186 | 0.073 | **15.4 bp** | 29.8 bp |
+| NN · param loss | 0.0009 | **0.081** | **0.058** | 40.4 bp | 48.6 bp |
+| NN · IV loss | 0.0019 | 0.160 | 0.157 | 34.7 bp | 45.0 bp |
 | NN + LM | 0.0007 | 0.185 | 0.073 | 15.4 bp | 29.8 bp |
-
-For comparison, the parameter-loss network from Section 6 reaches ρ RMSE 0.078 and ν RMSE 0.059 on the full test set, **better than LM on both**.
 
 **How to read this:**
 
-* **LM fits the noisy quotes more closely than the true parameters do** (29.8 bp vs the 33.5 bp floor). This is exactly what least squares does with 3 parameters and 15 quotes: the expected residual is $\sigma\sqrt{(M-p)/M} = 33.5\sqrt{12/15} \approx 30$ bp, which matches the observed 29.8 bp almost perfectly. LM therefore absorbs part of the noise into the parameters.
-* **Where the noise goes**: α is pinned down by the ATM level, so LM recovers it very well. ρ is the parameter that absorbs the noise. The error histograms show that LM's ρ errors are **very concentrated around zero but have heavy tails**: most smiles are calibrated almost perfectly, while a minority land far away (up to ±0.8), and these outliers drive its RMSE of 0.186. The network's errors have a wider core but much thinner tails. A robust metric (median absolute error) would rank LM much better on ρ than the RMSE does; reporting both is the honest summary.
-* **The network acts as a regularised estimator.** It has seen hundreds of thousands of noisy smiles, implicitly learned the parameter prior and the noise structure, and predicts something close to $E[\theta \mid \text{smile}]$. It never produces LM's catastrophic ρ outliers, but it also never achieves LM's precision on well-behaved smiles.
-* **NN + LM converges to exactly the same solution as LM** (identical numbers): the least-squares problem has a single dominant minimum that LM finds from either starting point, so a better initial guess changes neither the answer nor (Section 7.1) the time.
-* In practice the choice depends on the goal. If you need to **reproduce market quotes exactly** (e.g. pricing exotics consistently with vanillas), use LM. If you care about **stable parameters** that do not jump when a few quotes are noisy (e.g. parameter time series for risk management and hedging), the network has the edge.
+* **The parameter-loss network estimates ρ and ν better than LM**, with less than half of LM's ρ RMSE. LM is better on α and much better on the smile itself.
+* **LM fits the noisy quotes more closely than the true parameters do** (29.8 bp vs the 33.5 bp floor). This is exactly what least squares does with 3 parameters and 15 quotes: the expected residual is $\sigma\sqrt{(M-p)/M} = 33.5\sqrt{12/15} \approx 30$ bp. LM therefore absorbs part of the noise into the parameters.
+* **Where the noise goes**: α is pinned down by the ATM level, so LM recovers it very well. ρ is the parameter that absorbs the noise. LM's ρ errors are **very concentrated around zero but have heavy tails**: its median absolute ρ error (0.031) is as good as the parameter-loss network's (0.033), but its mean absolute error (0.095 vs 0.053) and RMSE are much worse, because a minority of smiles land far from the truth.
+* **The network acts as a regularised estimator.** It has seen many noisy smiles, implicitly learned the parameter prior and the noise structure, and predicts something close to $E[\theta \mid \text{smile}]$. It does not produce LM's large ρ outliers, but it also does not reach LM's precision on well-behaved smiles.
+* **NN + LM converges to the same solution as LM**: the least-squares problem has a single dominant minimum that LM finds from either starting point.
+* In practice the choice depends on the goal. To **reproduce market quotes** (e.g. pricing exotics consistently with vanillas), use LM. For **stable parameters** that do not jump when a few quotes are noisy (e.g. parameter time series for risk management and hedging), the parameter-loss network has the edge.
 
 ---
 ## 8. Robustness to noise
 
-We keep the trained network fixed (it was trained with 25 bp noise), evaluate it on test data at different noise levels, and compare with LM. This answers a practical question: **when market data quality deteriorates, which method degrades more?**
+We keep the trained networks fixed (they were trained with 25 bp noise), evaluate them on test data at different noise levels, and compare with LM. This answers a practical question: **when market data quality deteriorates, which method degrades more?**
 
 With zero noise LM should recover the parameters exactly in theory (the data come from the Hagan formula itself), whereas the network has an inherent approximation error. As the noise grows, the relative advantage may flip.
 """)
@@ -668,20 +665,21 @@ code(r"""
 noise_levels = [0, 10, 25, 50, 100]
 n_lm_noise = min(300, N_LM)
 rng_noise = np.random.default_rng(SEED + 1)
-curves_rho, curves_iv = {best_name: [], "LM": []}, {best_name: [], "LM": []}
+curves_rho = {n: [] for n in NN_NAMES + ["LM"]}
+curves_iv = {n: [] for n in NN_NAMES + ["LM"]}
 for nb in noise_levels:
     ivn = add_noise(test["iv_clean"].astype(float), cfg, nb, rng_noise)
     xn = x_scaler.transform(build_features(ivn, test["T"].astype(float), test["F"].astype(float))).astype(np.float32)
-    p_nn = predict_params(models[best_name], xn, y_tf)
     sub = slice(0, n_lm_noise)
+    cases = [(n, predict_params(models[n], xn, y_tf), test["params"], test["K"], test["F"], test["T"], test["iv_clean"])
+             for n in NN_NAMES]
     p_lm = calibrate_batch(K64[sub], ivn[sub], F64[sub], T64[sub], cfg.beta)["params"]
-    for name, p, pt, k, f, t in [(best_name, p_nn, test["params"], test["K"], test["F"], test["T"]),
-                                 ("LM", p_lm, test["params"][sub], K64[sub], F64[sub], T64[sub])]:
+    cases.append(("LM", p_lm, test["params"][sub], K64[sub], F64[sub], T64[sub], test["iv_clean"][sub]))
+    for name, p, pt, k, f, t, iv_ref in cases:
         curves_rho[name].append(np.sqrt(np.mean((p[:, 1] - pt[:, 1]) ** 2)))
-        iv_ref = test["iv_clean"][sub] if name == "LM" else test["iv_clean"]
         curves_iv[name].append(np.sqrt(np.mean(iv_rmse_per_sample_bp(p, k, f, t, iv_ref, cfg.beta) ** 2)))
-    print(f"noise {nb:>3} bp | ρ RMSE: NN {curves_rho[best_name][-1]:.4f}, LM {curves_rho['LM'][-1]:.4f} "
-          f"| IV RMSE vs clean: NN {curves_iv[best_name][-1]:.1f} bp, LM {curves_iv['LM'][-1]:.1f} bp")
+    print(f"noise {nb:>3} bp | ρ RMSE: " + ", ".join(f"{n} {curves_rho[n][-1]:.3f}" for n in curves_rho)
+          + " | IV RMSE vs clean (bp): " + ", ".join(f"{n} {curves_iv[n][-1]:.1f}" for n in curves_iv))
 
 fig = plot_noise_robustness(noise_levels, curves_rho, "ρ RMSE")
 savefig(fig, "14_noise_rho"); plt.show()
@@ -692,9 +690,17 @@ savefig(fig, "15_noise_iv"); plt.show()
 md(r"""
 **This is one of the key results of the project.**
 
-* **ρ RMSE**: LM goes from exactly 0 without noise to about 0.11 at 10 bp, 0.21 at 25 bp and 0.34 at 100 bp. The network is almost flat: about 0.145 without noise and still only about 0.17 at 100 bp. **The two curves cross at roughly 15 bp of noise.** Below that LM is better; above it the network is better, and at 100 bp its ρ error is about half of LM's.
-* **IV RMSE vs the clean smile**: LM's error grows linearly with the noise (about 0.6 × the noise level), while the network has a **floor of about 28 bp** even without noise. That floor is the network's own approximation error. As noise grows the gap narrows (28 bp at 0 noise vs about 8 bp at 100 bp), but on smile accuracy LM stays ahead at every noise level tested.
-* **Interpretation**: the network trades precision for robustness. It is a poor choice for clean data, where an exact solver is unbeatable, but its parameter estimates degrade far more gracefully as data quality deteriorates. Reducing the 28 bp floor (Section 9) would move the crossover point further to the left.
+| Noise (ATM) | ρ RMSE: LM | param-loss NN | IV-loss NN | IV RMSE vs clean: LM | param-loss NN | IV-loss NN |
+|---|---|---|---|---|---|---|
+| 0 bp | 0.000 | 0.054 | 0.158 | 0.0 bp | 35.3 bp | 31.3 bp |
+| 10 bp | 0.114 | 0.059 | 0.159 | 6.6 bp | 36.0 bp | 31.8 bp |
+| 25 bp | 0.202 | 0.078 | 0.160 | 15.9 bp | 39.8 bp | 34.3 bp |
+| 50 bp | 0.225 | 0.116 | 0.164 | 29.9 bp | 50.7 bp | 42.0 bp |
+| 100 bp | 0.337 | 0.177 | 0.180 | 60.7 bp | 83.4 bp | 65.3 bp |
+
+* **ρ RMSE**: LM recovers ρ exactly without noise, but already at 10 bp its error (0.114) is about twice that of the parameter-loss network (0.059), and the network stays ahead at every higher noise level. The network's error does grow with noise (0.054 → 0.177), but more slowly than LM's. The IV-loss network is almost insensitive to noise (0.158 → 0.180) because its error is dominated by the identifiability problem, not by noise; it overtakes LM only from about 25 bp.
+* **IV RMSE vs the clean smile**: LM is the most accurate at every noise level. Both networks have a **floor of 31–35 bp** even without noise, which is their own approximation error. At 100 bp the IV-loss network (65 bp) is close to LM (61 bp), while the parameter-loss network (83 bp) is clearly worse.
+* **Interpretation**: the networks trade smile accuracy for robust parameters. An exact solver is unbeatable on clean data; with noisy quotes the parameter-loss network gives the most reliable ρ and ν.
 """)
 
 # =============================================================================
@@ -704,7 +710,7 @@ md(r"""
 
 We use a **one-at-a-time** design: starting from the baseline architecture, we change one hyperparameter at a time, keep the others fixed, and look at the validation metrics. This is much cheaper than a full grid search and makes the role of each hyperparameter easier to interpret.
 
-To save time we use 50k training samples, at most 60 epochs, patience 8, and the hybrid loss throughout. The conclusions are **relative**; the final models are still trained on the full data.
+To save time we use 50k training samples, at most 60 epochs, patience 8, and the parameter loss throughout. The conclusions are **relative**; the final models are still trained on the full data.
 
 | Hyperparameter | Values |
 |---|---|
@@ -717,7 +723,7 @@ To save time we use 50k training samples, at most 60 epochs, patience 8, and the
 """)
 
 code(r"""
-sens_path = "results/sensitivity.csv"
+sens_path = "results/sensitivity_param.csv"
 if RUN_SENSITIVITY and (RETRAIN or not os.path.exists(sens_path)):
     variations = {
         "hidden_dims": [(64, 64), (128, 128, 64), (256, 256, 128), (256, 256, 256, 128)],
@@ -727,7 +733,7 @@ if RUN_SENSITIVITY and (RETRAIN or not os.path.exists(sens_path)):
         "lr": [3e-4, 1e-3, 3e-3],
         "batch_size": [256, 512, 2048],
     }
-    base_cfg = TrainConfig(loss="hybrid", iv_weight=10.0, max_epochs=60, patience=8, lr_patience=3, seed=SEED)
+    base_cfg = TrainConfig(loss="param", max_epochs=60, patience=8, lr_patience=3, seed=SEED)
     t0 = time.perf_counter()
     sens = pd.DataFrame(sensitivity_analysis(SABRCalibrationNN, MLP_KW, splits, y_tf, cfg.beta,
                                              variations, base_cfg, n_train=50_000))
@@ -745,94 +751,79 @@ if sens is not None:
 """)
 
 md(r"""
-**Results** (best validation IV RMSE; baseline architecture = 43.5 bp):
+**Results** (best validation values; baseline = (128,128,64), dropout 0.2, BatchNorm, ReLU, lr 1e-3, batch 512):
 
-| Change from baseline | Val IV RMSE | Val param MSE |
+| Change from baseline | Val param MSE | Val IV RMSE |
 |---|---|---|
-| **dropout = 0** | **22.1 bp** | **0.124** |
-| dropout = 0.1 | 35.3 bp | 0.227 |
-| dropout = 0.3 | 51.0 bp | 0.345 |
-| hidden_dims = (256, 256, 128) | 30.9 bp | 0.239 |
-| hidden_dims = (256, 256, 256, 128) | 39.8 bp | 0.254 |
-| hidden_dims = (64, 64) | 44.9 bp | 0.331 |
-| batchnorm = False | 58.2 bp | 0.411 |
-| activation = tanh / silu | 38.2 / 46.4 bp | 0.320 / 0.320 |
-| lr = 3e-3 / 3e-4 | 67.2 / 46.6 bp | 0.342 / 0.315 |
-| batch_size = 256 / 2048 | 40.1 / 46.9 bp | 0.310 / 0.322 |
+| *baseline* | 0.0614 | 46.9 bp |
+| hidden_dims = (64, 64) | 0.0629 | 57.2 bp |
+| hidden_dims = (256, 256, 128) | **0.0603** | 33.0 bp |
+| hidden_dims = (256, 256, 256, 128) | 0.0606 | 37.0 bp |
+| dropout = 0 | 0.0610 | **31.6 bp** |
+| dropout = 0.1 / 0.3 | 0.0607 / 0.0625 | 34.8 / 57.9 bp |
+| batchnorm = False | 0.0617 | 56.4 bp |
+| activation = silu / tanh | 0.0615 / 0.0610 | 46.6 / 47.7 bp |
+| lr = 3e-4 / 3e-3 | 0.0621 / 0.0608 | 46.2 / 45.6 bp |
+| batch_size = 256 / 2048 | 0.0626 / 0.0617 | 50.6 / 48.2 bp |
 
-* **Dropout is the single most harmful component of the baseline architecture.** Performance improves monotonically as dropout decreases, and removing it halves both the IV error (43.5 → 22.1 bp) and the parameter error (0.31 → 0.12). It is also the only configuration (together with tanh) that used the full 60-epoch budget, i.e. it was still improving when training stopped. This confirms the point made in Section 3: with 200k training samples there is essentially no overfitting to prevent, and dropout only injects noise into a precise regression.
-* **BatchNorm, on the other hand, is essential**: without it the IV error rises to 58 bp and training stops after only 15 epochs.
-* **Width helps, depth does not**: going to (256, 256, 128) gives a solid gain (30.9 bp), while adding a fourth layer gives less. Capacity is a secondary bottleneck; the main one is dropout.
-* **Learning rate 3e-3 is too high** (training becomes unstable and stops after 9 epochs). Batch size and activation make differences of a few bp.
-* **Caveat**: each configuration is trained once, on 50k samples, with validation curves that are themselves noisy (Section 5.3). Differences of a few bp (activation, batch size) are within run-to-run noise; only the effects of dropout, BatchNorm, width and the high learning rate are clearly larger than that.
+* **The parameter MSE (the training objective) barely moves**: all runs lie between 0.060 and 0.063, a spread of about 4%. The hyperparameters have almost no effect on how well ρ and ν are recovered. A plausible reading is that parameter accuracy is limited by the information in a noisy 15-point smile rather than by the network; this was not tested directly.
+* **The smile error moves a lot**, from 32 to 58 bp.
+* **Network size**: width helps the smile fit (57.2 → 46.9 → 33.0 bp going from 6k to 28k to 105k parameters), while a fourth layer does not (37.0 bp).
+* **Dropout hurts the smile fit monotonically** (31.6 bp without it, 57.9 bp at 0.3). With this much data there is little overfitting to prevent.
+* **BatchNorm helps the smile fit** (56.4 bp without it).
+* Activation and learning rate change the results by about 1 bp, batch size by a few bp.
+* **Caveat**: each configuration is trained once and the validation IV RMSE is noisy from epoch to epoch (Section 5.3), so differences of a few bp are within run-to-run noise.
 
-> **Recommendation**: the natural final model is the baseline with `dropout = 0` and `hidden_dims = (256, 256, 128)`, retrained on the full data.
-
----
-## 10. Extensions
-
-### 10.1 Physics-informed no-arbitrage loss
-
-Section 2 showed that over a wide strike range the Hagan formula can produce a **negative risk-neutral density**, i.e. butterfly arbitrage. By Breeden–Litzenberger, the density is the second derivative of the call price with respect to strike:
-
-$$p(K) = \frac{\partial^2 C(K)}{\partial K^2} \ge 0 .$$
-
-On 120 points of $K/F\in[0.2, 3.0]$ we compute Hagan IVs from the predicted parameters → Black prices → second differences, and penalize negative density:
-
-$$L = L_{\text{hybrid}} + \lambda_{\text{arb}} \cdot \frac{1}{N\cdot M'}\sum_{i,j} \max\big(0,\, -F_i\,\hat p_i(K_j)\big).$$
-
-Note that the penalty range is **much wider** than the input grid $[0.7, 1.3]$: we want the network to produce arbitrage-free parameters even in the extrapolation region it never "sees". There is a **trade-off**: a small share of the true parameters themselves violate no-arbitrage over the wide range (an inherent flaw of the Hagan approximation), so forcing violations to zero may cost some closeness to the true parameters.
+> **Recommendation**: removing dropout and using `hidden_dims = (256, 256, 128)` should improve the smile fit at no cost in parameter accuracy. This configuration has not been trained on the full data.
 """)
 
 code(r"""
-NAME = "NN · hybrid + no-arb"
-models[NAME], hists[NAME] = get_or_train("nn_hybrid_arb", SABRCalibrationNN, MLP_KW,
-                                         loss="hybrid", iv_weight=10.0, arb_weight=1.0)
+NAME = "NN · IV + no-arb"
+models[NAME], hists[NAME] = get_or_train("nn_iv_arb", SABRCalibrationNN, MLP_KW, loss="iv", arb_weight=1.0)
 preds[NAME] = predict_params(models[NAME], test["x"], y_tf)
-arb_cmp = pd.DataFrame([summary_row(n, test["params"], preds[n], test, cfg.beta) for n in ["NN · hybrid loss", NAME]]
+arb_cmp = pd.DataFrame([summary_row(n, test["params"], preds[n], test, cfg.beta) for n in ["NN · IV loss", NAME]]
                        + [summary_row("(true params)", test["params"], test["params"], test, cfg.beta)]).set_index("method")
 display(arb_cmp[["RMSE_alpha", "RMSE_rho", "RMSE_nu", "IV_RMSE_vs_clean_bp", "arb_violation_%"]])
 """)
 
 md(r"""
-**Results.** The penalty lowers the violation rate only slightly, from 0.66% to 0.58%, at a negligible cost (IV RMSE 31.8 → 32.2 bp; parameter errors essentially unchanged).
+**Results.** The penalty had **no measurable effect**. The violation rate is 0.59% without it and 0.62% with it, and the accuracy is unchanged within the variation expected between two training runs (IV RMSE 34.3 vs 33.7 bp; ρ RMSE 0.160 vs 0.157).
 
-The more interesting number is the reference row: **the true parameters violate no-arbitrage in 1.82% of cases**, more than any network. Even without a penalty, all networks produce fewer arbitrageable parameter sets than the truth (param loss 1.5%, IV loss 0.59%, hybrid 0.66%). The reason is the shrinkage seen in Section 6: networks pull extreme parameters (especially large ν) towards the middle of the range, and those extreme values are exactly where the Hagan formula breaks down. The penalty therefore has very little left to fix.
-
-So in this setting the no-arbitrage loss is **not harmful but also not very useful**; the networks are already "safer" than the labels. The penalty would matter more with wider parameter ranges (longer maturities, higher ν). The underlying problem is the Hagan approximation itself: a thorough fix would be the arbitrage-free SABR formulas of Antonov–Konikov–Spector, or PDE methods.
-
-### 10.2 Convolutional layers over the whole smile
-
-A fully connected network treats the 15 IVs as 15 unrelated features. But a smile is an **ordered curve** with local structure (slope, curvature) between neighbouring strikes. 1D convolutions are a natural way to extract such local patterns, effectively letting the network learn its own "finite-difference operators".
-
-Architecture: `smile (1×15) → Conv1d(32, k=3) → ReLU → Conv1d(64, k=3) → ReLU → flatten`, concatenated with $(T, \log F)$ and fed to an MLP head `128 → 64 → 3`.
+The more interesting number is the reference row: **the true parameters violate no-arbitrage in 1.82% of cases**, more than any network (parameter loss 1.50%, IV loss 0.59%). The networks shrink extreme parameters (especially large ν) towards the middle of the range, and those extreme values are exactly where the Hagan formula breaks down, so there is little left for the penalty to fix. A larger penalty weight or wider parameter ranges might change this; only $\lambda_{\text{arb}} = 1$ was tested. The underlying problem is the Hagan approximation itself: a thorough fix would be the SABR analytics of Antonov–Konikov–Spector, or PDE methods.
 """)
 
 code(r"""
 CNN_KW = dict(n_strikes=N_STRIKES, n_scalar=INPUT_DIM - N_STRIKES, channels=(32, 64), kernel_size=3,
               head_dims=(128, 64), dropout=0.1)
 print("CNN trainable parameters:", count_parameters(SABRCalibrationCNN(**CNN_KW)))
-NAME = "CNN · hybrid loss"
-models[NAME], hists[NAME] = get_or_train("cnn_hybrid", SABRCalibrationCNN, CNN_KW, loss="hybrid", iv_weight=10.0)
-preds[NAME] = predict_params(models[NAME], test["x"], y_tf)
+# Train the CNN with each of the two losses, so it can be compared like-for-like with the MLP
+for NAME, fname, loss in [("CNN · param loss", "cnn_param", "param"), ("CNN · IV loss", "cnn_iv", "iv")]:
+    models[NAME], hists[NAME] = get_or_train(fname, SABRCalibrationCNN, CNN_KW, loss=loss)
+    preds[NAME] = predict_params(models[NAME], test["x"], y_tf)
 
 final = pd.DataFrame([summary_row(n, test["params"], p, test, cfg.beta) for n, p in preds.items()]).set_index("method")
 display(final); final.to_csv("results/test_summary_all.csv")
-fig = plot_training_curves({k: hists[k] for k in ["NN · hybrid loss", "CNN · hybrid loss"]})
+display(final.loc[["NN · param loss", "CNN · param loss", "NN · IV loss", "CNN · IV loss"],
+                  ["RMSE_alpha", "RMSE_rho", "RMSE_nu", "IV_RMSE_vs_clean_bp"]])
+fig = plot_training_curves({k: hists[k] for k in ["NN · param loss", "CNN · param loss", "NN · IV loss", "CNN · IV loss"]})
 savefig(fig, "18_cnn_vs_mlp_curves"); plt.show()
 """)
 
 md(r"""
-**Results.** The CNN is the **best model on every metric** among those trained with the hybrid loss:
+**Results** (test set):
 
-| Model (hybrid loss) | RMSE α | RMSE ρ | RMSE ν | IV RMSE vs clean |
-|---|---|---|---|---|
-| MLP (baseline architecture) | 0.0018 | 0.148 | 0.145 | 31.8 bp |
-| CNN | **0.0016** | **0.135** | **0.122** | **25.5 bp** |
+| Loss | Model | RMSE α | RMSE ρ | RMSE ν | IV RMSE vs clean |
+|---|---|---|---|---|---|
+| Parameter | MLP | 0.0009 | 0.078 | 0.059 | 39.8 bp |
+| Parameter | CNN | 0.0009 | 0.078 | 0.059 | 38.2 bp |
+| IV | MLP | 0.0019 | 0.160 | 0.159 | 34.3 bp |
+| IV | CNN | **0.0017** | **0.148** | **0.139** | **26.7 bp** |
 
-Its validation curve is also smoother and it keeps improving for longer (best epoch about 73 vs about 53 for the MLP).
+* **With the parameter loss the CNN brings no improvement**: the ρ and ν errors are the same to three decimals, and the smile error is 1.6 bp lower.
+* **With the IV loss the CNN is clearly better**: the smile error falls from 34.3 to 26.7 bp (the best of all networks), and the ρ and ν errors fall by 7% and 12%.
+* This matches Section 9: parameter accuracy under the parameter loss does not respond to more capacity, whereas the smile fit does.
 
-**Caveat for a fair comparison**: the CNN differs from the MLP in more than the convolutions. It uses **dropout 0.1 instead of 0.2 and no BatchNorm**, and it has about five times as many parameters (138,051 vs 27,907). Section 9 showed that lower dropout and more width each help on their own, so part of the CNN's advantage is probably due to these differences rather than to the convolutions. A clean comparison would match dropout and parameter count.
+**Caveat for a fair comparison**: the CNN differs from the MLP in more than the convolutions. It uses **dropout 0.1 instead of 0.2 and no BatchNorm**, and it has about five times as many parameters (138,051 vs 27,907). Section 9 showed that less dropout and more width improve the smile fit on their own, so the gain cannot be attributed to the convolutions. The CNN is also much slower to train (about 14 and 19 minutes vs about one minute on a CPU).
 """)
 
 md(r"""
@@ -847,18 +838,18 @@ A further extension (can be listed as future work in the report): **feed all smi
 
 ### Main findings
 
-1. **Speed**: the network calibrates a smile about **25× faster** than LM one at a time on a CPU (0.037 vs 0.93 ms) and about **3,000–4,000× faster** in batch mode. A GPU only helps in batch mode; for single smiles its call overhead makes it no faster than LM.
-2. **Robust parameters under noise**: with 25 bp of quote noise, the parameter-loss network estimates ρ and ν **more accurately than LM** (ρ RMSE 0.078 vs 0.186, ν RMSE 0.059 vs 0.073). LM absorbs the noise into ρ and occasionally produces large outliers; the network behaves like a regularised estimator. In the noise sweep, the network's ρ error is almost flat while LM's grows steadily, with a crossover at about 15 bp.
-3. **But LM fits smiles better**: LM's IV error against the clean smile is 15 bp versus 32–40 bp for the networks, and the network has an error floor of about 28 bp even on noise-free data.
-4. **The loss function determines which kind of accuracy you get**: the parameter MSE gives the best parameters, the IV MSE gives better smiles but lets ν collapse towards the middle of its range. This is the ρ–ν identifiability problem made visible (hourglass-shaped error cloud).
-5. **The baseline architecture underfits because of Dropout**: removing it halves the validation IV error (43.5 → 22.1 bp), whereas BatchNorm is essential. The convolutional network (with less dropout) is the best model trained, at 25.5 bp.
-6. **The no-arbitrage penalty has little to do here**: the networks already produce fewer arbitrageable parameter sets (0.6–1.5%) than the true labels (1.8%), because they shrink extreme parameters.
+1. **Speed**: the network calibrates a smile about **22× faster** than LM one at a time on a CPU and thousands of times faster in batch mode. A GPU only helps in batch mode; for single smiles its call overhead makes it no faster than LM.
+2. **Robust parameters under noise**: with 25 bp of quote noise, the parameter-loss network estimates ρ and ν **more accurately than LM** (ρ RMSE 0.078 vs 0.186, ν RMSE 0.059 vs 0.073). LM absorbs the noise into ρ and occasionally produces large outliers; the network behaves like a regularised estimator. In the noise sweep the parameter-loss network has the lower ρ error at every noise level from 10 bp upwards.
+3. **But LM fits smiles better**: LM's IV error against the clean smile is 15 bp versus 34–40 bp for the networks, which keep an error of 31–35 bp even on noise-free data.
+4. **The loss function determines which kind of accuracy you get**: the parameter MSE gives the best parameters, the IV MSE gives a somewhat better smile fit but lets ν collapse towards the middle of its range. This is the ρ–ν identifiability problem made visible (hourglass-shaped error cloud).
+5. **Architecture**: under the parameter loss, parameter accuracy is almost insensitive to the hyperparameters (validation MSE 0.060–0.063), while the smile fit improves without Dropout and with wider layers. A CNN brings no gain under the parameter loss and a clear gain under the IV loss (26.7 vs 34.3 bp), although that comparison is confounded.
+6. **The no-arbitrage penalty had no measurable effect**: the networks already produce fewer arbitrageable parameter sets (0.6–1.5%) than the true labels (1.8%), because they shrink extreme parameters.
 
 ### Next steps
 
-* Retrain the MLP with `dropout = 0` and `hidden_dims = (256, 256, 128)` on the full data; the sensitivity analysis suggests the IV error could roughly halve, which would also move the noise crossover with LM to lower noise levels.
+* Train the configuration recommended by the sensitivity analysis on the full data.
 * Compare the CNN and MLP at equal dropout and parameter count to isolate the benefit of convolutions.
-* Report a robust metric (median absolute error) next to RMSE, since LM's RMSE is driven by a minority of outliers.
+* Repeat the experiments over several seeds and report confidence intervals.
 
 ### Limitations
 
