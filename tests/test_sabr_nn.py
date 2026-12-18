@@ -78,3 +78,31 @@ def test_lm_recovers_parameters_on_clean_data():
     res = calibrate_batch(ds["K"], ds["iv_clean"], ds["F"], ds["T"], 0.5)
     assert res["success"].all()
     assert np.max(np.abs(res["params"] - ds["params"])) < 1e-5
+
+
+def test_static_arbitrage_checks():
+    from sabr_nn.evaluate import static_arbitrage_rates, butterfly_violation_rate
+
+    Fv, Tv = np.array([0.04, 0.04]), np.array([1.0, 3.0])
+    # a mild smile is clean; a long-dated, high vol-of-vol, strongly skewed one breaks the Hagan formula
+    params = np.array([[0.05, -0.2, 0.3], [0.08, -0.75, 0.8]])
+    r_ok = static_arbitrage_rates(params[:1], Fv[:1], Tv[:1], 0.5)
+    assert r_ok["any_static_%"] == 0.0
+    r_bad = static_arbitrage_rates(params[1:], Fv[1:], Tv[1:], 0.5)
+    assert r_bad["butterfly_%"] == 100.0
+    assert butterfly_violation_rate(params, Fv, Tv, 0.5) == 0.5
+
+
+def test_calendar_condition():
+    from sabr_nn.data import DataConfig, generate_pair_dataset
+    from sabr_nn.evaluate import calendar_violation_rate
+
+    cfg = DataConfig()
+    pr = generate_pair_dataset(2000, cfg, seed=3)
+    assert (pr["T2"] > pr["T1"]).all() and pr["T2"].max() <= cfg.T_range[1]
+    args = (pr["T1"], pr["T2"], pr["F"], cfg.beta, cfg.moneyness)
+    # same parameters at a longer maturity: total variance increases
+    assert calendar_violation_rate(pr["params"], pr["params"], *args) == 0.0
+    # halving alpha at the longer maturity lowers total variance: every pair must be flagged
+    low = pr["params"] * np.array([0.5, 1.0, 1.0])
+    assert calendar_violation_rate(pr["params"], low, *args) == 100.0

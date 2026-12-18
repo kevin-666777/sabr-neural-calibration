@@ -32,7 +32,7 @@ md(r"""
 | 7 | Speed and accuracy vs. Levenberg–Marquardt |
 | 8 | Robustness to noise |
 | 9 | Hyperparameter sensitivity analysis |
-| 10 | Extensions: physics-informed no-arbitrage loss, CNN, multiple maturities |
+| 10 | Extensions: static no-arbitrage conditions (butterfly, call spread, wings, calendar) and penalties, CNN, multiple maturities |
 | 11 | Conclusions and limitations |
 
 ### Code layout
@@ -54,8 +54,8 @@ main.ipynb            # this notebook
 ### How to run
 
 * Dependencies: `pip install -r requirements.txt` (NumPy, SciPy, pandas, matplotlib, PyTorch; on Apple Silicon PyTorch ships with MPS support).
-* `RETRAIN = False` loads the trained models from `results/` and only recomputes the evaluation and figures (a few minutes). Set `RETRAIN = True` to retrain everything from scratch.
-* Training everything from scratch (`RETRAIN = True`) took about 45 minutes on an M-series Mac CPU, most of it for the two convolutional networks. Set `RUN_SENSITIVITY = False` to skip the hyperparameter study.
+* `RETRAIN = False` loads the trained models from `results/` (any model without a saved checkpoint is trained and saved) and only recomputes the evaluation and figures (a few minutes). Set `RETRAIN = True` to retrain everything from scratch.
+* Training everything from scratch (`RETRAIN = True`) took about an hour on an M-series Mac CPU, most of it for the two convolutional networks. Set `RUN_SENSITIVITY = False` to skip the hyperparameter study.
 * Figures are saved to `figures/` and tables to `results/`, ready for the report and presentation.
 """)
 
@@ -69,11 +69,13 @@ import torch
 from sabr_nn import sabr
 from sabr_nn.sabr import hagan_vol_np, hagan_vol_torch, sabr_mc_smile, density_np
 from sabr_nn.data import DataConfig, generate_dataset, prepare_splits, add_noise, build_features, PARAM_NAMES
+from sabr_nn.data import generate_pair_dataset, prepare_pair_splits, pack_pairs
 from sabr_nn.model import SABRCalibrationNN, SABRCalibrationCNN, count_parameters
 from sabr_nn.train import TrainConfig, train_model, predict_params, time_inference, sensitivity_analysis
-from sabr_nn.train import save_checkpoint, load_checkpoint, get_device, accelerator_device
+from sabr_nn.train import save_checkpoint, load_checkpoint, get_device, accelerator_device, train_pair_model
 from sabr_nn.calibrate_lm import calibrate_batch
-from sabr_nn.evaluate import summary_row, param_metrics, iv_rmse_per_sample_bp, arb_violation_rate
+from sabr_nn.evaluate import summary_row, param_metrics, iv_rmse_per_sample_bp
+from sabr_nn.evaluate import butterfly_violation_rate, static_arbitrage_rates, calendar_violation_rate, smile_from_params
 from sabr_nn.plots import *
 
 # ---------------- Global settings ----------------
@@ -247,11 +249,11 @@ ax.set_xlabel("K / F"); ax.set_ylabel("risk-neutral density × F"); ax.legend()
 ax.set_title(f"Hagan approximation breaking down (T={T_}, ρ={r_}, ν={n_})")
 savefig(fig, "05_negative_density"); plt.show()
 print(f"Share of true parameter sets with negative density on the wide range K/F in [0.2, 3]: "
-      f"{100 * arb_violation_rate(ds['params'][:20000], ds['F'][:20000], ds['T'][:20000], cfg.beta):.2f}%")
+      f"{100 * butterfly_violation_rate(ds['params'][:20000], ds['F'][:20000], ds['T'][:20000], cfg.beta):.2f}%")
 """)
 
 md(r"""
-This is the motivation for the physics-informed no-arbitrage loss (Section 10).
+Negative density is **butterfly arbitrage**, one of several static no-arbitrage conditions. Section 10.1 lists all of them, checks each one, and tests penalties for them.
 
 ### 2.2 Feature and target transforms
 
@@ -615,10 +617,10 @@ md(r"""
 
 **Results.**
 
-* **LM** needs about 0.91 ms per smile.
-* **Network on CPU**: 0.040 ms for a single smile (about **22× faster**) and 0.0003 ms per smile in batch mode (about **3,500× faster**).
-* **Network on GPU (MPS)**: in batch mode it is the fastest of all (about 4,200× faster than LM), but for **a single smile it takes 0.88 ms, no faster than LM**. Every GPU call has a fixed launch and synchronisation overhead that dwarfs the actual computation for a network this small; the GPU only pays off when many smiles are processed together.
-* **NN + LM** brings **no real speed-up** (0.88 ms vs 0.91 ms). The simple heuristic initial guess is already good enough for LM to converge in about a dozen function evaluations, and most of the time per smile is fixed Python and SciPy overhead rather than iterations.
+* **LM** needs about 0.90 ms per smile.
+* **Network on CPU**: 0.039 ms for a single smile (about **23× faster**) and 0.0002 ms per smile in batch mode (about **4,000× faster**).
+* **Network on GPU (MPS)**: in batch mode it is the fastest of all (about 22,000× faster than LM in this run), but for **a single smile it takes 0.29 ms, about seven times longer than on the CPU**. Every GPU call has a fixed launch and synchronisation overhead that dwarfs the actual computation for a network this small; the GPU only pays off when many smiles are processed together. The GPU timings are also the least stable: over four runs of this notebook the batch speed-up ranged from about 4,000× to 22,000× and the single-smile time from 0.26 to 0.88 ms, while the LM and CPU timings stayed within about 10%.
+* **NN + LM** brings **no real speed-up** (0.84 ms vs 0.90 ms). The simple heuristic initial guess is already good enough for LM to converge in about a dozen function evaluations, and most of the time per smile is fixed Python and SciPy overhead rather than iterations.
 
 ### 7.2 Accuracy comparison (on the same N_LM test samples)
 """)
@@ -777,19 +779,204 @@ md(r"""
 > **Recommendation**: removing dropout and using `hidden_dims = (256, 256, 128)` should improve the smile fit at no cost in parameter accuracy. This configuration has not been trained on the full data.
 """)
 
+md(r"""
+---
+## 10. Extensions
+
+### 10.1 Static no-arbitrage conditions
+
+A calibrated smile is only usable if the option prices it implies cannot be combined into a riskless profit. "No arbitrage" is a **set** of conditions, not a single one. For undiscounted call prices $C(K, T)$ on a forward $F$, with total implied variance $w(K, T) = \sigma_{\text{imp}}(K, T)^2\, T$:
+
+| Condition | Requirement | Trade that exploits a violation | Needs |
+|---|---|---|---|
+| **Butterfly** | $\partial^2 C / \partial K^2 \ge 0$ (the risk-neutral density is non-negative) | butterfly spread with negative cost | one smile |
+| **Call spread** | $-1 \le \partial C / \partial K \le 0$ | vertical spread with negative cost, or worth more than its maximum payoff | one smile |
+| **Price bounds** | $(F - K)^+ \le C \le F$ | the option against the forward | one smile |
+| **Wing growth** (Lee, 2004) | $w(K, T) < 2\,\lvert \ln(K/F) \rvert$ as $K \to 0$ or $\infty$ | implied by the above at extreme strikes | one smile |
+| **Calendar** | $w(K, T_1) \le w(K, T_2)$ for $T_1 < T_2$ | calendar spread with negative cost | two maturities |
+
+Two remarks on what can go wrong in our setting:
+
+* The network outputs SABR parameters and prices come from the Hagan formula through Black's formula. Any finite, positive implied volatility gives a Black price inside the price bounds, so **that condition holds by construction**; we only report whether the implied volatility is finite and positive.
+* The first four conditions concern **one smile**. The calendar condition links **two maturities**, and our network calibrates every maturity independently, so nothing in the architecture enforces it.
+
+#### (a) Conditions for a single maturity
+
+Checked on a wide strike range, $K/F \in [0.2, 3]$ (the training grid is $[0.7, 1.3]$); the wing condition is checked at $K/F \in \{0.02, 0.05, 20, 50\}$. Entries are the percentage of calibrated parameter sets that violate each condition. The row for the true parameters shows how often the Hagan formula itself is at fault.
+""")
+
 code(r"""
-NAME = "NN · IV + no-arb"
-models[NAME], hists[NAME] = get_or_train("nn_iv_arb", SABRCalibrationNN, MLP_KW, loss="iv", arb_weight=1.0)
-preds[NAME] = predict_params(models[NAME], test["x"], y_tf)
-arb_cmp = pd.DataFrame([summary_row(n, test["params"], preds[n], test, cfg.beta) for n in ["NN · IV loss", NAME]]
-                       + [summary_row("(true params)", test["params"], test["params"], test, cfg.beta)]).set_index("method")
-display(arb_cmp[["RMSE_alpha", "RMSE_rho", "RMSE_nu", "IV_RMSE_vs_clean_bp", "arb_violation_%"]])
+arb_sets = {"(true params)": (test["params"], slice(None)), "LM": (lm_res["params"], lm_idx)}
+arb_sets.update({n: (preds[n], slice(None)) for n in NN_NAMES})
+
+def static_table(sets):
+    rows = {n: static_arbitrage_rates(p, test["F"][i].astype(float), test["T"][i].astype(float), cfg.beta)
+            for n, (p, i) in sets.items()}
+    return pd.DataFrame(rows).T.astype(float).round(2)
+
+display(static_table(arb_sets))
 """)
 
 md(r"""
-**Results.** The penalty had **no measurable effect**. The violation rate is 0.59% without it and 0.62% with it, and the accuracy is unchanged within the variation expected between two training runs (IV RMSE 34.3 vs 33.7 bp; ρ RMSE 0.160 vs 0.157).
+#### (b) Calendar arbitrage: two maturities
 
-The more interesting number is the reference row: **the true parameters violate no-arbitrage in 1.82% of cases**, more than any network (parameter loss 1.50%, IV loss 0.59%). The networks shrink extreme parameters (especially large ν) towards the middle of the range, and those extreme values are exactly where the Hagan formula breaks down, so there is little left for the penalty to fix. A larger penalty weight or wider parameter ranges might change this; only $\lambda_{\text{arb}} = 1$ was tested. The underlying problem is the Hagan approximation itself: a thorough fix would be the SABR analytics of Antonov–Konikov–Spector, or PDE methods.
+The calendar condition cannot be checked on one smile. We therefore build **pairs**: the same underlying and the same true SABR parameters, quoted at two maturities $T_1 < T_2$, each with its own independent noise, and **each calibrated separately**, exactly as a desk would calibrate two expiries. A pair violates the condition if $w(K, T_2) < w(K, T_1)$ at any of the 15 quoted strikes.
+
+The true parameters never violate it here (same parameters, longer maturity), so every violation below is created by the calibration reacting to noise. The closer the two maturities, the smaller the true gap in total variance and the easier it is for noise to reverse the order, so we test gaps of one and three months. The row "noisy quotes" applies the same test directly to the raw quotes without any model.
+""")
+
+code(r"""
+def calendar_table(nets, gaps=(1 / 12, 0.25), n_pairs=20000, n_lm=1000, refs=True):
+    # Percent of maturity pairs with calendar arbitrage, for each calibration method and maturity gap
+    out = {}
+    for gap in gaps:
+        pr = generate_pair_dataset(n_pairs, cfg, seed=SEED + 100, gap_range=(gap, gap))
+        pk = pack_pairs(pr, x_scaler, y_tf)
+        F_, T1_, T2_ = pr["F"], pr["T1"], pr["T2"]
+        col = {}
+        if refs:
+            col["(true params)"] = calendar_violation_rate(pr["params"], pr["params"], T1_, T2_, F_, cfg.beta, cfg.moneyness)
+            w1, w2 = pr["iv1_noisy"] ** 2 * T1_[:, None], pr["iv2_noisy"] ** 2 * T2_[:, None]
+            col["noisy quotes (no model)"] = 100 * float((w2 < w1).any(1).mean())
+            s = slice(0, n_lm)
+            lm1 = calibrate_batch(pr["K"][s], pr["iv1_noisy"][s], F_[s], T1_[s], cfg.beta)["params"]
+            lm2 = calibrate_batch(pr["K"][s], pr["iv2_noisy"][s], F_[s], T2_[s], cfg.beta)["params"]
+            col[f"LM ({n_lm} pairs)"] = calendar_violation_rate(lm1, lm2, T1_[s], T2_[s], F_[s], cfg.beta, cfg.moneyness)
+        for n, m in nets.items():
+            p1, p2 = predict_params(m, pk["x1"], y_tf), predict_params(m, pk["x2"], y_tf)
+            col[n] = calendar_violation_rate(p1, p2, T1_, T2_, F_, cfg.beta, cfg.moneyness)
+        out[f"gap {round(12 * gap)}m: calendar violations %"] = col
+    return pd.DataFrame(out).astype(float).round(2)
+
+cal_base = calendar_table({n: models[n] for n in NN_NAMES})
+display(cal_base)
+""")
+
+md(r"""
+#### (c) Penalties in the loss (physics-informed training)
+
+Two penalties are tested, one for each kind of condition.
+
+**Static penalty for one maturity (butterfly + call spread).** Call prices are rebuilt from the predicted parameters on 120 strikes with $K/F \in [0.2, 3]$ and the loss becomes
+
+$$\mathcal{L} = \mathcal{L}_{\text{IV}} + \lambda_{\text{static}} \Big( \underbrace{\text{mean}\big[\max(0, -F\,\partial_{KK} C)\big]}_{\text{butterfly}} + \underbrace{\text{mean}\big[\max(0, \partial_K C) + \max(0, -1 - \partial_K C)\big]}_{\text{call spread}} \Big), \qquad \lambda_{\text{static}} = 1 .$$
+
+**Calendar penalty for two maturities.** The network is trained on pairs of smiles $(T_1 < T_2)$ that share their true parameters. It is applied to each smile separately, and the loss adds the relative amount by which total variance decreases:
+
+$$\mathcal{L} = \tfrac12\big(\mathcal{L}(T_1) + \mathcal{L}(T_2)\big) + \lambda_{\text{cal}}\; \text{mean}\!\left[\frac{\max\big(0,\; w(K, T_1) - w(K, T_2)\big)}{w(K, T_1)}\right].$$
+
+The pairs have gaps $T_2 - T_1 \sim U[2\text{ weeks}, 3\text{ months}]$, where violations actually occur. Training on pairs changes the training data as well as the loss, so the penalised networks are compared with a **control trained on the same pairs with $\lambda_{\text{cal}} = 0$**; the difference isolates the penalty.
+
+The penalty term is small in absolute size (of order $10^{-5}$ for the unpenalised networks), so the weight has to be large to matter, and there is no natural scale for it. We therefore train a **sweep $\lambda_{\text{cal}} \in \{1, 10, 100, 1000\}$** for each of the two losses and look at the trade-off between calendar violations and accuracy.
+""")
+
+code(r"""
+# Static penalty (single maturity): butterfly + call spread
+NAME = "NN · IV + static penalty"
+models[NAME], hists[NAME] = get_or_train("nn_iv_static", SABRCalibrationNN, MLP_KW, loss="iv", arb_weight=1.0)
+preds[NAME] = predict_params(models[NAME], test["x"], y_tf)
+
+# Calendar penalty: train on maturity pairs, sweeping the penalty weight (0 = control)
+CAL_WEIGHTS = [0, 1, 10, 100, 1000]
+pairs = generate_pair_dataset(100_000, cfg, seed=SEED + 1)
+pair_splits = prepare_pair_splits(pairs, x_scaler, y_tf, seed=SEED)
+print("pairs train / val / test:", *(len(pair_splits[k]["F"]) for k in ("train", "val", "test")))
+
+def get_or_train_pair(name, loss, cal_weight):
+    path = f"results/{name}.pt"
+    if not RETRAIN and os.path.exists(path):
+        m, h = load_checkpoint(path, SABRCalibrationNN)
+        print(f"[{name}] loaded (best epoch {h['best_epoch']})")
+        return m, h
+    torch.manual_seed(SEED)
+    m = SABRCalibrationNN(**MLP_KW)
+    t0 = time.perf_counter()
+    m, h = train_pair_model(m, pair_splits, y_tf, cfg.beta, TrainConfig(seed=SEED, loss=loss, verbose=0),
+                            cal_weight=float(cal_weight))
+    h["train_time_s"] = time.perf_counter() - t0
+    print(f"[{name}] trained in {h['train_time_s']:.0f}s, best epoch {h['best_epoch']}, "
+          f"val calendar violations {h['val_calendar_%'][h['best_epoch'] - 1]:.2f}%")
+    save_checkpoint(path, m, MLP_KW, h)
+    return m.cpu().eval(), h
+
+# (display name, checkpoint name, loss, lambda_cal); the lambda = 0 checkpoints are the controls
+PAIR_MODELS = [(f"NN · {lab}, pairs, λ_cal={w}", f"nn_{loss}_pairs" if w == 0 else f"nn_{loss}_cal{w}", loss, w)
+               for loss, lab in (("param", "param"), ("iv", "IV")) for w in CAL_WEIGHTS]
+for NAME, fname, loss, cw in PAIR_MODELS:
+    models[NAME], hists[NAME] = get_or_train_pair(fname, loss, cw)
+    preds[NAME] = predict_params(models[NAME], test["x"], y_tf)
+""")
+
+code(r"""
+# Everything in one table: accuracy on the usual test set, static conditions, calendar condition
+ARB_NAMES = NN_NAMES + ["NN · IV + static penalty"] + [n for n, *_ in PAIR_MODELS]
+acc = pd.DataFrame([summary_row(n, test["params"], preds[n], test, cfg.beta) for n in ARB_NAMES]).set_index("method")
+stat = static_table({n: (preds[n], slice(None)) for n in ARB_NAMES})
+cal_all = pd.concat([cal_base.loc[[i for i in cal_base.index if i not in NN_NAMES]],
+                     calendar_table({n: models[n] for n in ARB_NAMES}, refs=False)])
+arb_cmp = (acc[["RMSE_rho", "RMSE_nu", "alpha_MAPE_%", "IV_RMSE_vs_clean_bp"]]
+           .join(stat[["butterfly_%", "call_spread_%", "wing_%"]]).join(cal_all.loc[ARB_NAMES]))
+arb_cmp.round(3).to_csv("results/arbitrage_table.csv")
+cal_all.to_csv("results/calendar_table.csv")
+with pd.option_context("display.width", 250, "display.max_columns", 20):
+    display(arb_cmp.round(3))
+""")
+
+code(r"""
+# Trade-off of the calendar penalty: violations (1-month gap) against smile error, one line per loss
+col_cal = [c for c in arb_cmp.columns if c.startswith("gap 1m")][0]
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.8))
+for ax, ycol, ylab in ((axes[0], "IV_RMSE_vs_clean_bp", "IV RMSE vs clean smile (bp, log scale)"),
+                       (axes[1], "RMSE_rho", "RMSE of ρ")):
+    for k, (loss, lab) in enumerate((("param", "parameter loss"), ("iv", "IV loss"))):
+        names = [n for n, _, l, _ in PAIR_MODELS if l == loss]
+        ax.plot(arb_cmp.loc[names, col_cal], arb_cmp.loc[names, ycol], "o-", lw=2, ms=8, color=PALETTE[k],
+                markeredgecolor="white", label=lab)
+        for n, w in zip(names, CAL_WEIGHTS):
+            ax.annotate(f"λ={w}", (arb_cmp.loc[n, col_cal], arb_cmp.loc[n, ycol]), textcoords="offset points",
+                        xytext=(6, 6), fontsize=8)
+    ax.axvline(cal_all.loc[[i for i in cal_all.index if i.startswith("LM")][0], col_cal], color="gray", ls="--", lw=1,
+               label="LM (violations only)")
+    ax.set_xlabel("calendar violations, 1-month gap (%)"); ax.set_ylabel(ylab); ax.legend()
+axes[0].set_yscale("log")
+fig.suptitle("Calendar penalty: fewer violations against accuracy, as the weight λ_cal grows")
+savefig(fig, "19_calendar_tradeoff"); plt.show()
+""")
+
+md(r"""
+**Results for the single-maturity conditions.**
+
+* **Call spread: no violations at all**, for the true parameters, LM and every network. **Wing condition:** rare (0.33% for the true parameters, 0.4% for LM, 0.26% and 0.02% for the two networks). The only single-maturity condition that fails at a material rate is the **butterfly** condition: 1.82% for the true parameters, 3.0% for LM, 1.50% for the parameter-loss network and 0.59% for the IV-loss network.
+* The true parameters violate the butterfly condition more often than either network. These violations come from the Hagan approximation at extreme parameters (large $\nu^2 T$), and the networks shrink extreme parameters towards the middle of the range.
+* **The static penalty has no measurable effect**: butterfly violations 0.59% without it and 0.58% with it, and the same accuracy within the variation between two training runs (IV RMSE 34.3 vs 33.3 bp). Only $\lambda_{\text{static}} = 1$ was tested.
+
+**Results for the calendar condition (no penalty).**
+
+* The true parameters never violate it, so every violation is caused by noise. The raw noisy quotes violate it in **41.6%** of pairs one month apart and 2.3% of pairs three months apart.
+* Any calibration removes most of this: LM 4.7%, parameter-loss network 6.4%, IV-loss network 3.0% at one month; all at or below 0.12% at three months. Calibrating each maturity separately, the networks are in the same range as LM.
+
+**Results for the calendar penalty** (violations for pairs one month apart; $\lambda_{\text{cal}} = 0$ is the control):
+
+| $\lambda_{\text{cal}}$ | Param loss: violations | IV RMSE | $\alpha$ rel. error | IV loss: violations | IV RMSE | butterfly |
+|---|---|---|---|---|---|---|
+| 0 | 6.65% | 43 bp | 1.1% | 3.20% | 36 bp | 0.61% |
+| 1 | 6.06% | 81 bp | 1.6% | 3.32% | 35 bp | 0.64% |
+| 10 | 5.74% | 265 bp | 5.5% | 2.64% | 40 bp | 0.62% |
+| 100 | 5.46% | 593 bp | 14.1% | 2.26% | 47 bp | 1.63% |
+| 1000 | 2.38% | 948 bp | 26.5% | 0.36% | 141 bp | 5.30% |
+
+* **The controls match the networks trained on single smiles** (ρ RMSE 0.078 and 0.155, calendar violations 6.65% and 3.20% against 6.4% and 3.0%), so the differences below come from the penalty and not from the change of training data.
+* **With the parameter loss the penalty mostly does harm.** Up to $\lambda_{\text{cal}} = 100$ the violations fall only from 6.65% to 5.46%, while the smile error grows from 43 to 593 bp and the relative error of $\alpha$ from 1% to 14%. Even the smallest weight nearly doubles the smile error.
+* **With the IV loss there is a real but expensive trade-off.** $\lambda_{\text{cal}} = 10$ lowers the violations from 3.2% to 2.6% for 4 bp of smile error. Bringing them down to 0.4% costs a smile error of 141 bp, roughly doubles the ρ and ν errors, and raises the butterfly violations from 0.6% to 5.3%: one condition is traded for another.
+* **No weight reduces the violations substantially without a clear loss of accuracy.** At a three-month gap all networks are already at or below 0.12%, so there is nothing for the penalty to fix.
+
+**Interpretation.** The violations are caused by the independent noise in the two smiles, and the network sees one smile at a time. It cannot make its two estimates agree with each other, because it never observes the other maturity. The only way it can satisfy the penalty is to distort its output systematically as a function of $T$ so that total variance is pushed apart, which is consistent with the steadily growing bias in $\alpha$. This explanation was not tested separately. It suggests that a penalty in the loss is the wrong place to enforce the calendar condition for a network that calibrates each maturity on its own; the natural fix is to **calibrate all maturities of an underlying jointly** (Section 10.3).
+""")
+
+md(r"""
+### 10.2 Convolutional network
+
+The 15 implied volatilities are an ordered sequence in strike, so a 1-D convolution can look at local shape (level, slope, curvature) before the dense layers. To compare like with like, the CNN is trained with each of the two losses.
 """)
 
 code(r"""
@@ -838,12 +1025,12 @@ A further extension (can be listed as future work in the report): **feed all smi
 
 ### Main findings
 
-1. **Speed**: the network calibrates a smile about **22× faster** than LM one at a time on a CPU and thousands of times faster in batch mode. A GPU only helps in batch mode; for single smiles its call overhead makes it no faster than LM.
+1. **Speed**: the network calibrates a smile about **23× faster** than LM one at a time on a CPU and thousands of times faster in batch mode. A GPU only helps in batch mode; for single smiles its call overhead makes it about seven times slower than the CPU.
 2. **Robust parameters under noise**: with 25 bp of quote noise, the parameter-loss network estimates ρ and ν **more accurately than LM** (ρ RMSE 0.078 vs 0.186, ν RMSE 0.059 vs 0.073). LM absorbs the noise into ρ and occasionally produces large outliers; the network behaves like a regularised estimator. In the noise sweep the parameter-loss network has the lower ρ error at every noise level from 10 bp upwards.
 3. **But LM fits smiles better**: LM's IV error against the clean smile is 15 bp versus 34–40 bp for the networks, which keep an error of 31–35 bp even on noise-free data.
 4. **The loss function determines which kind of accuracy you get**: the parameter MSE gives the best parameters, the IV MSE gives a somewhat better smile fit but lets ν collapse towards the middle of its range. This is the ρ–ν identifiability problem made visible (hourglass-shaped error cloud).
 5. **Architecture**: under the parameter loss, parameter accuracy is almost insensitive to the hyperparameters (validation MSE 0.060–0.063), while the smile fit improves without Dropout and with wider layers. A CNN brings no gain under the parameter loss and a clear gain under the IV loss (26.7 vs 34.3 bp), although that comparison is confounded.
-6. **The no-arbitrage penalty had no measurable effect**: the networks already produce fewer arbitrageable parameter sets (0.6–1.5%) than the true labels (1.8%), because they shrink extreme parameters.
+6. **No-arbitrage**: of the static conditions, the call-spread condition is never violated and the wing condition rarely; the ones that fail are the **butterfly** condition (0.6–1.5% for the networks, 3.0% for LM, 1.8% for the true parameters, which points to the Hagan formula) and, for close maturities, the **calendar** condition (3–6% for the networks and 4.7% for LM at a one-month gap, against 42% for the raw noisy quotes). **Penalties in the loss did not help**: the static penalty had no measurable effect, and the calendar penalty lowers the violations only by distorting the fit.
 
 ### Next steps
 

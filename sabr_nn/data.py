@@ -208,3 +208,56 @@ def prepare_splits(ds, seed=0):
         )
 
     return dict(train=pack(tr), val=pack(va), test=pack(te)), x_scaler, y_tf
+
+
+# ---------------------------------------------------------------------------
+# 6. Maturity pairs (for calendar-arbitrage checks and the calendar penalty)
+# ---------------------------------------------------------------------------
+def generate_pair_dataset(n, cfg: DataConfig | None = None, seed=0, gap_range=(1.0 / 24.0, 0.25)):
+    """Generate n pairs of smiles of the SAME underlying and SAME SABR parameters at two maturities T1 < T2.
+
+    T2 = T1 + gap with gap ~ U[gap_range]. Each smile gets its own independent quote noise, exactly as if the
+    two expiries were quoted and calibrated separately. Returns a dict of arrays.
+    """
+    cfg = cfg or DataConfig()
+    rng = np.random.default_rng(seed)
+    p = sample_parameters(n, cfg, rng)
+    gap = rng.uniform(gap_range[0], gap_range[1], n)
+    T1 = rng.uniform(cfg.T_range[0], cfg.T_range[1] - gap_range[1], n)
+    T2 = T1 + gap
+    # alpha is backed out at T1 and then kept: the two maturities share one parameter set
+    alpha = alpha_from_atm_vol(p["sigma_atm"], p["F"], T1, cfg.beta, p["rho"], p["nu"])
+    F = p["F"]
+    K = F[:, None] * cfg.moneyness[None, :]
+    sd = cfg.noise_bp * 1e-4 * (1.0 + cfg.noise_wing_mult * np.abs(np.log(cfg.moneyness)))[None, :]
+    out = dict(F=F, K=K, T1=T1, T2=T2, params=np.stack([alpha, p["rho"], p["nu"]], axis=1))
+    for tag, T in (("1", T1), ("2", T2)):
+        clean = hagan_vol_np(K, F[:, None], T[:, None], alpha[:, None], cfg.beta, p["rho"][:, None], p["nu"][:, None])
+        out[f"iv{tag}_clean"] = clean
+        out[f"iv{tag}_noisy"] = clean + sd * rng.standard_normal(clean.shape)
+    ok = np.ones(n, bool)
+    for k in ("iv1_clean", "iv2_clean", "iv1_noisy", "iv2_noisy"):
+        ok &= np.isfinite(out[k]).all(1) & (out[k] > 0.01).all(1)
+    return {k: v[ok] for k, v in out.items()}
+
+
+def pack_pairs(pairs, x_scaler, y_tf, idx=None):
+    """Network inputs and targets for a pair dataset, using the scalers fitted on the main training set."""
+    idx = np.arange(len(pairs["F"])) if idx is None else idx
+    d = dict(
+        x1=x_scaler.transform(build_features(pairs["iv1_noisy"][idx], pairs["T1"][idx], pairs["F"][idx])).astype(np.float32),
+        x2=x_scaler.transform(build_features(pairs["iv2_noisy"][idx], pairs["T2"][idx], pairs["F"][idx])).astype(np.float32),
+        y=y_tf.to_y(pairs["params"][idx]).astype(np.float32),
+        params=pairs["params"][idx],
+    )
+    for k in ("iv1_clean", "iv2_clean", "K", "T1", "T2", "F"):
+        d[k] = pairs[k][idx].astype(np.float32)
+    d["iv1_noisy"], d["iv2_noisy"] = pairs["iv1_noisy"][idx], pairs["iv2_noisy"][idx]
+    return d
+
+
+def prepare_pair_splits(pairs, x_scaler, y_tf, frac=(0.70, 0.15, 0.15), seed=0):
+    """Split a pair dataset into train / val / test and build the network inputs."""
+    tr, va, te = split_indices(len(pairs["F"]), frac, seed)
+    return dict(train=pack_pairs(pairs, x_scaler, y_tf, tr), val=pack_pairs(pairs, x_scaler, y_tf, va),
+                test=pack_pairs(pairs, x_scaler, y_tf, te))

@@ -10,7 +10,7 @@ Zizhe Zhou
 
 Calibrating a stochastic volatility model means solving a nonlinear least-squares problem for every smile, every time the market moves. We study the alternative of learning the inverse map directly: a neural network takes an observed implied-volatility smile and returns the SABR parameters $(\alpha, \rho, \nu)$ in a single forward pass. Networks are trained on 200,000 synthetic smiles generated with the Hagan et al. (2002) approximation and perturbed with strike-dependent quote noise. Two loss functions are compared, a parameter MSE and an implied-volatility MSE through a differentiable Hagan formula, and both are benchmarked against per-smile Levenberg–Marquardt (LM) calibration.
 
-The network calibrates a smile **22× faster than LM one at a time and about 3,500× faster in batch**. Under 25 bp of quote noise, the network trained on parameter MSE estimates the correlation $\rho$ with less than half of LM's error (RMSE 0.078 vs. 0.186), and it keeps this advantage at every noise level from 10 bp upwards. LM, however, reproduces the smile itself more accurately (15 bp vs. 34–40 bp), and the networks retain an error of 31–35 bp even on noise-free data. The choice of loss decides which kind of accuracy is obtained: the IV loss fits smiles somewhat better but lets $\nu$ collapse towards the middle of its range, a direct manifestation of the $\rho$–$\nu$ identifiability problem. In a hyperparameter study, parameter accuracy is almost insensitive to the architecture, while the smile fit improves by a third without Dropout or with wider layers.
+The network calibrates a smile **23× faster than LM one at a time and about 4,000× faster in batch**. Under 25 bp of quote noise, the network trained on parameter MSE estimates the correlation $\rho$ with less than half of LM's error (RMSE 0.078 vs. 0.186), and it keeps this advantage at every noise level from 10 bp upwards. LM, however, reproduces the smile itself more accurately (15 bp vs. 34–40 bp), and the networks retain an error of 31–35 bp even on noise-free data. The choice of loss decides which kind of accuracy is obtained: the IV loss fits smiles somewhat better but lets $\nu$ collapse towards the middle of its range, a direct manifestation of the $\rho$–$\nu$ identifiability problem. In a hyperparameter study, parameter accuracy is almost insensitive to the architecture, while the smile fit improves by a third without Dropout or with wider layers. All static no-arbitrage conditions are checked: butterfly and calendar arbitrage occur in a few percent of calibrations, for the networks and for LM alike, and penalty terms in the loss do not remove them without damaging the fit.
 
 ---
 
@@ -20,10 +20,9 @@ Test set: 30,000 held-out smiles, 25 bp ATM quote noise. LM benchmark on the fir
 
 | Method | RMSE α | RMSE ρ | RMSE ν | MAE ρ | MAE ν | IV RMSE vs. clean smile | Time per smile |
 |---|---|---|---|---|---|---|---|
-| Levenberg–Marquardt | **0.0007** | 0.186 | 0.073 | 0.095 | 0.053 | **15.4 bp** | 0.91 ms |
-| NN · parameter loss | 0.0009 | **0.078** | **0.059** | **0.053** | **0.045** | 39.8 bp | 0.040 ms single, 0.0003 ms batch (CPU) |
+| Levenberg–Marquardt | **0.0007** | 0.186 | 0.073 | 0.095 | 0.053 | **15.4 bp** | 0.90 ms |
+| NN · parameter loss | 0.0009 | **0.078** | **0.059** | **0.053** | **0.045** | 39.8 bp | 0.039 ms single, 0.0002 ms batch (CPU) |
 | NN · IV loss | 0.0019 | 0.160 | 0.159 | 0.111 | 0.133 | 34.3 bp | ″ |
-| NN · IV loss + no-arbitrage | 0.0019 | 0.157 | 0.159 | 0.109 | 0.133 | 33.7 bp | ″ |
 | CNN · parameter loss | 0.0009 | 0.078 | 0.059 | 0.053 | 0.044 | 38.2 bp | — |
 | CNN · IV loss | 0.0017 | 0.148 | 0.139 | 0.101 | 0.111 | 26.7 bp | — |
 | *(true parameters)* | 0 | 0 | 0 | 0 | 0 | 0 | — |
@@ -94,7 +93,8 @@ Gradients are verified with `torch.autograd.gradcheck`, including an exactly at-
 |---|---|
 | Parameter | MSE in $y$-space |
 | IV | $\frac{1}{NM}\sum_{i,j}\big(\sigma_{\text{Hagan}}(K_j;\theta_i)-\sigma_{\text{Hagan}}(K_j;\hat\theta_i)\big)^2$ against the *clean* smile, backpropagated through the differentiable Hagan formula |
-| IV + no-arbitrage (extension) | IV + $\lambda\cdot\text{mean}\big(\max(0,-F\,\hat p(K))\big)$, where $\hat p$ is the Breeden–Litzenberger density of the *predicted* smile on $K/F\in[0.2,3]$, far beyond the input grid |
+| + static penalty (extension) | IV + $\lambda\cdot\text{mean}\big[\max(0,-F\,\partial_{KK}\hat C)+\max(0,\partial_K\hat C)+\max(0,-1-\partial_K\hat C)\big]$: butterfly and call-spread violations of the *predicted* smile on $K/F\in[0.2,3]$, far beyond the input grid |
+| + calendar penalty (extension) | trained on pairs of smiles at maturities $T_1<T_2$: $\tfrac12\big(L(T_1)+L(T_2)\big)+\lambda_{\text{cal}}\cdot\text{mean}\big[\max(0,\hat w(T_1)-\hat w(T_2))/\hat w(T_1)\big]$ with total variance $w=\sigma^2T$ |
 
 **Training.** Adam (learning rate $10^{-3}$, batch size 512), ReduceLROnPlateau, early stopping on validation loss (patience 15), gradient clipping.
 
@@ -134,16 +134,17 @@ For the parameter-loss network, the errors in $\rho$ and $\nu$ form a compact cl
 
 | | Time per smile | Speed-up vs. LM |
 |---|---|---|
-| Levenberg–Marquardt | 0.909 ms | 1× |
-| NN, CPU, one smile at a time | 0.040 ms | 22× |
-| NN, CPU, batch | 0.00026 ms | 3,480× |
-| NN, GPU (Apple MPS), one smile at a time | 0.877 ms | 1.0× |
-| NN, GPU (Apple MPS), batch | 0.00022 ms | 4,166× |
-| NN initial guess + LM refinement | 0.876 ms | 1.0× |
+| Levenberg–Marquardt | 0.899 ms | 1× |
+| NN, CPU, one smile at a time | 0.039 ms | 23× |
+| NN, CPU, batch | 0.00022 ms | 4,082× |
+| NN, GPU (Apple MPS), one smile at a time | 0.288 ms | 3.1× |
+| NN, GPU (Apple MPS), batch | 0.000041 ms | 21,998× |
+| NN initial guess + LM refinement | 0.844 ms | 1.1× |
 
 **Speed.**
 
-* A GPU only pays off in batch mode. For a network of this size, the fixed kernel-launch and synchronisation cost of a single call is as large as an entire LM calibration.
+* A GPU only pays off in batch mode. For a network of this size, the fixed kernel-launch and synchronisation cost outweighs the computation itself: a single smile takes 0.29 ms on the GPU, about seven times longer than on the CPU (0.039 ms).
+* The GPU timings are the least stable. Over four runs of the timing code the batch speed-up ranged from about 4,000× to 22,000× and the single-smile time from 0.26 to 0.88 ms, while the LM and CPU timings stayed within about 10%.
 * Warm-starting LM from the network's prediction gives neither a real speed-up nor a different answer: LM already converges in about 12 function evaluations from a simple heuristic guess, and the run time is dominated by fixed overhead.
 
 **Accuracy.**
@@ -198,8 +199,48 @@ Each configuration was trained once and the validation IV RMSE is noisy, so diff
 
 ### 3.6 Extensions
 
-* **No-arbitrage penalty.** Added to the IV loss, the penalty had no measurable effect: 0.59% of predictions are arbitrageable without it and 0.62% with it. The networks already produce *fewer* arbitrageable parameter sets than the ground truth (0.6–1.5% vs. 1.8%): by shrinking extreme parameters, they avoid the region where the Hagan expansion breaks down. Only $\lambda=1$ was tested.
-* **Convolutional network.** The CNN was trained with each loss. Under the parameter loss it brings no improvement (same $\rho$ and $\nu$ errors, 38.2 vs. 39.8 bp on the smile). Under the IV loss it is clearly better (26.7 vs. 34.3 bp, the best smile fit of all networks). This comparison is **confounded**, however: the CNN also uses less dropout (0.1), no BatchNorm and about 5× more parameters (138,051 vs. 27,907), and Section 3.5 shows that lower dropout and greater width improve the smile fit on their own.
+#### Static no-arbitrage conditions
+
+No-arbitrage is a set of conditions. With undiscounted call prices $C(K,T)$ and total implied variance $w=\sigma_{\text{imp}}^2T$:
+
+| Condition | Requirement | Concerns |
+|---|---|---|
+| Butterfly | $\partial^2C/\partial K^2\ge0$ (non-negative density; Breeden & Litzenberger, 1978) | one smile |
+| Call spread | $-1\le\partial C/\partial K\le0$ | one smile |
+| Price bounds | $(F-K)^+\le C\le F$ (holds by construction: prices come from Black's formula) | one smile |
+| Wing growth | $w<2\,\lvert\ln(K/F)\rvert$ at extreme strikes (Lee, 2004) | one smile |
+| Calendar | $w(K,T_1)\le w(K,T_2)$ for $T_1<T_2$ (Gatheral & Jacquier, 2014) | two maturities |
+
+Single-smile conditions are checked on $K/F\in[0.2,3]$. For the calendar condition, pairs of smiles with the same true parameters at two maturities receive independent noise and are calibrated separately. Entries are the share of calibrations that violate each condition.
+
+| Calibration | Butterfly | Call spread | Wing | Calendar, 1-month gap | Calendar, 3-month gap |
+|---|---|---|---|---|---|
+| True parameters | 1.82% | 0 | 0.33% | 0 | 0 |
+| Noisy quotes, no model | – | – | – | 41.6% | 2.28% |
+| Levenberg–Marquardt | 3.0% | 0 | 0.4% | 4.7% | 0.1% |
+| NN · parameter loss | 1.50% | 0 | 0.26% | 6.4% | 0.12% |
+| NN · IV loss | 0.59% | 0 | 0.02% | 3.0% | 0.02% |
+| NN · IV loss + static penalty | 0.58% | 0 | 0.01% | 3.4% | 0.03% |
+
+* **Butterfly arbitrage is a defect of the Hagan formula**: the true parameters violate it more often than either network, because the networks shrink extreme parameters. **Calendar arbitrage is caused by noise**: the true parameters never violate it, raw quotes one month apart do so in 42% of pairs, and any calibration brings this down to 3–6%, the networks being in the same range as LM.
+* **The static penalty had no measurable effect** (0.59% → 0.58%, $\lambda=1$ only).
+* **The calendar penalty gives no useful trade-off.** Weight sweep, with a control trained on the same pairs at $\lambda_{\text{cal}}=0$:
+
+| $\lambda_{\text{cal}}$ | Param loss: calendar (1 m) | IV RMSE | α rel. error | IV loss: calendar (1 m) | IV RMSE | Butterfly |
+|---|---|---|---|---|---|---|
+| 0 | 6.65% | 43.3 bp | 1.1% | 3.20% | 35.5 bp | 0.61% |
+| 1 | 6.06% | 81.0 bp | 1.6% | 3.32% | 35.0 bp | 0.64% |
+| 10 | 5.74% | 265 bp | 5.5% | 2.64% | 39.9 bp | 0.62% |
+| 100 | 5.46% | 593 bp | 14.1% | 2.26% | 47.5 bp | 1.63% |
+| 1000 | 2.38% | 948 bp | 26.5% | 0.36% | 141 bp | 5.30% |
+
+<p align="center"><img src="figures/19_calendar_tradeoff.png" width="90%"></p>
+
+A plausible reading, not tested separately: the violations come from independent noise in the two smiles, and the network sees one smile at a time, so it can only satisfy the penalty by biasing its output as a function of $T$ (the error in α grows steadily). Enforcing the calendar condition requires calibrating the maturities of an underlying jointly.
+
+#### Convolutional network
+
+The CNN was trained with each loss. Under the parameter loss it brings no improvement (same $\rho$ and $\nu$ errors, 38.2 vs. 39.8 bp on the smile). Under the IV loss it is clearly better (26.7 vs. 34.3 bp, the best smile fit of all networks). This comparison is **confounded**, however: the CNN also uses less dropout (0.1), no BatchNorm and about 5× more parameters (138,051 vs. 27,907), and Section 3.5 shows that lower dropout and greater width improve the smile fit on their own.
 
 ## 4. Limitations
 
@@ -208,6 +249,7 @@ Each configuration was trained once and the validation IV RMSE is noisy, so diff
 * **No extrapolation guarantee.** Outside the sampled parameter ranges the network's output is unconstrained by data, whereas LM is not affected.
 * **Single seed.** The sensitivity study and all comparisons come from single runs, without confidence intervals.
 * **Unequal LM comparison.** LM accuracy is measured on 1,000 test smiles and network accuracy on all 30,000. Both are random draws from the same distribution.
+* **Arbitrage tests.** The calendar test uses pairs with identical true parameters, whereas real term structures have parameters that change with maturity. Each penalty weight was trained once.
 * **Fixed β.** The setup is restricted to $\beta=0.5$.
 
 ## 5. Next steps
@@ -215,7 +257,8 @@ Each configuration was trained once and the validation IV RMSE is noisy, so diff
 1. Train the MLP without dropout and with width (256, 256, 128) on the full data. The sensitivity study suggests this should improve the smile fit at no cost in parameter accuracy.
 2. Compare the CNN and the MLP at matched dropout and parameter count, to isolate the effect of convolutions.
 3. Report robust error metrics (median, quantiles) alongside RMSE, and confidence intervals over several seeds.
-4. Train on Monte Carlo or PDE labels, and test on market smiles.
+4. Calibrate several maturities of an underlying jointly, so that the calendar condition can be enforced.
+5. Train on Monte Carlo or PDE labels, and test on market smiles.
 
 ## 6. Reproducing the results
 
@@ -228,7 +271,7 @@ jupyter lab main.ipynb         # full study
 ```
 
 * `main.ipynb` loads the trained checkpoints in `results/` by default (`RETRAIN = False`) and re-runs every evaluation and figure in a few minutes.
-* Set `RETRAIN = True` to train all models from scratch. This took about 45 minutes on an Apple Silicon laptop CPU, most of it for the two convolutional networks.
+* Set `RETRAIN = True` to train all models from scratch. This took about an hour on an Apple Silicon laptop CPU, most of it for the two convolutional networks.
 * The notebook is generated from `tools/build_notebook.py`, so text and code can be edited in one place.
 
 ## 7. Repository structure
@@ -238,9 +281,9 @@ sabr_nn/                  Python package
   sabr.py                 Hagan formula (NumPy + differentiable PyTorch), Black, density, Monte Carlo
   data.py                 synthetic data, filtering, feature/target transforms, splits
   model.py                SABRCalibrationNN (MLP), SABRCalibrationCNN
-  train.py                losses (parameter / IV / no-arbitrage), training, timing, sensitivity study
+  train.py                losses (parameter / IV / arbitrage penalties), training on single smiles and on maturity pairs, timing, sensitivity study
   calibrate_lm.py         Levenberg–Marquardt benchmark
-  evaluate.py             metrics
+  evaluate.py             metrics and static no-arbitrage checks
   plots.py                figures
 main.ipynb                end-to-end study with discussion of every result
 tests/                    unit tests
@@ -264,9 +307,11 @@ tools/build_notebook.py   source of main.ipynb
 
 * Antonov, A., Konikov, M. & Spector, M. (2013). SABR spreads its wings. *Risk*, August 2013.
 * Breeden, D. T. & Litzenberger, R. H. (1978). Prices of state-contingent claims implicit in option prices. *Journal of Business*, 51(4), 621–651.
+* Gatheral, J. & Jacquier, A. (2014). Arbitrage-free SVI volatility surfaces. *Quantitative Finance*, 14(1), 59–71.
 * Hagan, P. S., Kumar, D., Lesniewski, A. S. & Woodward, D. E. (2002). Managing smile risk. *Wilmott Magazine*, September 2002, 84–108.
 * Hernandez, A. (2017). Model calibration with neural networks. *Risk*, 2017.
 * Horvath, B., Muguruza, A. & Tomas, M. (2021). Deep learning volatility: a deep neural network perspective on pricing and calibration in (rough) volatility models. *Quantitative Finance*, 21(1), 11–27. arXiv:1908.08806.
+* Lee, R. W. (2004). The moment formula for implied volatility at extreme strikes. *Mathematical Finance*, 14(3), 469–480.
 * McGhee, W. A. (2018). An artificial neural network representation of the SABR stochastic volatility model. SSRN 3288882; published in *Journal of Computational Finance*.
 
 ## Acknowledgements

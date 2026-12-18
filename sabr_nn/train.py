@@ -6,8 +6,10 @@ Training, prediction, timing and hyperparameter sensitivity analysis.
 Loss functions (TrainConfig.loss):
     'param'  : parameter MSE in y space
     'iv'     : plug predicted parameters into the differentiable Hagan formula; MSE vs true (clean) IVs
-If arb_weight > 0, a physics-informed no-arbitrage penalty is added: the risk-neutral density is approximated
-by second differences of Black prices on a fine strike grid, and negative density is penalized.
+If arb_weight > 0, a physics-informed static-arbitrage penalty for a single maturity is added. Call prices are
+rebuilt from the predicted smile on a wide strike grid, and two conditions are penalized: negative risk-neutral
+density (butterfly arbitrage) and a call price that is not decreasing in strike (call-spread arbitrage).
+Calendar arbitrage involves two maturities and is handled by ``train_pair_model``.
 """
 from __future__ import annotations
 
@@ -25,7 +27,7 @@ from .sabr import hagan_vol_torch, black_call_torch
 @dataclass
 class TrainConfig:
     loss: str = "param"          # 'param' | 'iv'
-    arb_weight: float = 0.0      # no-arbitrage penalty weight
+    arb_weight: float = 0.0      # weight of the single-maturity static-arbitrage penalty (butterfly + call spread)
     lr: float = 1e-3
     weight_decay: float = 0.0
     batch_size: int = 512
@@ -155,7 +157,19 @@ class SABRLoss:
         C = black_call_torch(Kf, F, T, ivf)
         dK = Kf[:, 1:2] - Kf[:, 0:1]
         dens = (C[:, 2:] - 2.0 * C[:, 1:-1] + C[:, :-2]) / dK**2 * F  # normalized by F -> dimensionless
-        return torch.relu(-dens).mean()
+        butterfly = torch.relu(-dens).mean()                            # density must be >= 0
+        slope = (C[:, 1:] - C[:, :-1]) / dK                             # dC/dK must lie in [-1, 0]
+        call_spread = (torch.relu(slope) + torch.relu(-1.0 - slope)).mean()
+        return butterfly + call_spread
+
+    def calendar_penalty(self, out1, out2, K, T1, T2, F):
+        """Relative decrease of total implied variance from T1 to T2 > T1 (zero when there is no calendar arbitrage)."""
+        Fc = F[:, None]
+        a1, r1, n1 = self.y_tf.from_y_torch(out1)
+        a2, r2, n2 = self.y_tf.from_y_torch(out2)
+        w1 = hagan_vol_torch(K, Fc, T1[:, None], a1, self.beta, r1, n1) ** 2 * T1[:, None]
+        w2 = hagan_vol_torch(K, Fc, T2[:, None], a2, self.beta, r2, n2) ** 2 * T2[:, None]
+        return (torch.relu(w1 - w2) / (w1.detach() + 1e-12)).mean()
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +247,112 @@ def train_model(model, splits, y_tf, beta, cfg: TrainConfig | None = None, **ove
             print(f"epoch {epoch:4d} | train {hist['train_loss'][-1]:.5f} | val {val_loss:.5f} "
                   f"| val IV RMSE {val_iv:6.2f} bp | lr {hist['lr'][-1]:.1e} "
                   f"| {hist['epoch_time'][-1]:.1f}s")
+        if bad >= cfg.patience:
+            if cfg.verbose:
+                print(f"Early stopping at epoch {epoch} (best val {best:.5f})")
+            break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    hist["best_epoch"] = int(np.nanargmin(hist["val_loss"]) + 1)
+    hist["device"] = str(device)
+    return model, hist
+
+
+# ---------------------------------------------------------------------------
+# Training on maturity pairs with a calendar-arbitrage penalty
+# ---------------------------------------------------------------------------
+_PAIR_KEYS = ("x1", "x2", "y", "iv1_clean", "iv2_clean", "K", "T1", "T2", "F")
+
+
+def _pair_loss(model, batch, loss_fn, cal_weight):
+    x1, x2, y, iv1, iv2, K, T1, T2, F = batch
+    out1, out2 = model(x1), model(x2)
+    l1, _ = loss_fn(out1, (x1, y, iv1, K, T1, F))
+    l2, _ = loss_fn(out2, (x2, y, iv2, K, T2, F))
+    cal = loss_fn.calendar_penalty(out1, out2, K, T1, T2, F)
+    return 0.5 * (l1 + l2) + cal_weight * cal, cal, out1, out2
+
+
+def train_pair_model(model, pair_splits, y_tf, beta, cfg: TrainConfig | None = None, cal_weight=10.0, **overrides):
+    """Train on pairs of smiles (same parameters, maturities T1 < T2) with a calendar-arbitrage penalty.
+
+    loss = 0.5 * (L(smile 1) + L(smile 2)) + cal_weight * calendar_penalty
+    where L is the usual single-smile loss selected by cfg.loss (plus the static penalty if cfg.arb_weight > 0).
+    Returns (best model, history) with the same history keys as ``train_model`` plus ``val_calendar_%``.
+    """
+    cfg = replace(cfg or TrainConfig(), **overrides)
+    torch.manual_seed(cfg.seed)
+    device = get_device(cfg.device)
+    model = model.to(device)
+    loss_fn = SABRLoss(cfg, y_tf, beta)
+
+    def loader(split, bs, shuffle):
+        return FastLoader([torch.as_tensor(split[k]) for k in _PAIR_KEYS], bs, shuffle=shuffle, drop_last=shuffle)
+
+    train_loader = loader(pair_splits["train"], cfg.batch_size, True)
+    val_loader = loader(pair_splits["val"], 4096, False)
+    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        opt, factor=cfg.lr_factor, patience=cfg.lr_patience, min_lr=cfg.min_lr)
+
+    hist = {k: [] for k in ("train_loss", "val_loss", "val_param_mse", "val_iv_rmse_bp", "val_calendar_%",
+                            "lr", "epoch_time")}
+    best, best_state, bad = np.inf, None, 0
+    for epoch in range(1, cfg.max_epochs + 1):
+        t0 = time.perf_counter()
+        model.train()
+        run, n = 0.0, 0
+        for batch in train_loader:
+            batch = [b.to(device) for b in batch]
+            opt.zero_grad(set_to_none=True)
+            loss, _, _, _ = _pair_loss(model, batch, loss_fn, cal_weight)
+            if not torch.isfinite(loss):
+                continue
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            opt.step()
+            run += loss.item() * len(batch[0])
+            n += len(batch[0])
+
+        model.eval()
+        tot, m, sq_param, sq_iv, n_iv, n_viol = 0.0, 0, 0.0, 0.0, 0, 0
+        with torch.no_grad():
+            for batch in val_loader:
+                batch = [b.to(device) for b in batch]
+                x1, x2, y, iv1, iv2, K, T1, T2, F = batch
+                loss, _, out1, out2 = _pair_loss(model, batch, loss_fn, cal_weight)
+                bs = len(x1)
+                tot += loss.item() * bs
+                sq_param += 0.5 * (((out1 - y) ** 2).mean().item() + ((out2 - y) ** 2).mean().item()) * bs
+                a1, r1, n1 = y_tf.from_y_torch(out1)
+                a2, r2, n2 = y_tf.from_y_torch(out2)
+                v1 = hagan_vol_torch(K, F[:, None], T1[:, None], a1, beta, r1, n1)
+                v2 = hagan_vol_torch(K, F[:, None], T2[:, None], a2, beta, r2, n2)
+                sq_iv += ((v1 - iv1) ** 2).sum().item() + ((v2 - iv2) ** 2).sum().item()
+                n_iv += v1.numel() + v2.numel()
+                n_viol += int(((v2 ** 2 * T2[:, None]) < (v1 ** 2 * T1[:, None])).any(dim=1).sum().item())
+                m += bs
+        val_loss = tot / m
+        sched.step(val_loss)
+
+        hist["train_loss"].append(run / max(n, 1))
+        hist["val_loss"].append(val_loss)
+        hist["val_param_mse"].append(sq_param / m)
+        hist["val_iv_rmse_bp"].append(1e4 * np.sqrt(sq_iv / n_iv))
+        hist["val_calendar_%"].append(100.0 * n_viol / m)
+        hist["lr"].append(opt.param_groups[0]["lr"])
+        hist["epoch_time"].append(time.perf_counter() - t0)
+
+        if val_loss < best - 1e-7:
+            best, bad = val_loss, 0
+            best_state = copy.deepcopy(model.state_dict())
+        else:
+            bad += 1
+        if cfg.verbose and (epoch % cfg.verbose == 0 or epoch == 1):
+            print(f"epoch {epoch:4d} | train {hist['train_loss'][-1]:.5f} | val {val_loss:.5f} "
+                  f"| val IV RMSE {hist['val_iv_rmse_bp'][-1]:6.2f} bp | val calendar violations "
+                  f"{hist['val_calendar_%'][-1]:5.2f}% | {hist['epoch_time'][-1]:.1f}s")
         if bad >= cfg.patience:
             if cfg.verbose:
                 print(f"Early stopping at epoch {epoch} (best val {best:.5f})")

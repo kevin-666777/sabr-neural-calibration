@@ -8,7 +8,7 @@ Analytical part of the SABR model:
     - ``hagan_vol_torch`` : PyTorch version, fully differentiable; used for the IV-MSE loss
 * Black formula and risk-neutral density check (Breeden-Litzenberger), used for
     - data filtering (dropping samples where the Hagan approximation breaks down / density < 0)
-    - the physics-informed no-arbitrage penalty
+    - the physics-informed static-arbitrage penalties
 
 All functions broadcast: parameters have shape (N, 1), strikes have shape (N, M) or (1, M).
 """
